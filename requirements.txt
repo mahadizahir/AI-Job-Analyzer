@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+pypdf
+python-multipart
+python-dotenv
+numpy
+sentence-transformers
+openai
+requests

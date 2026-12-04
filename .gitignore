@@ -1,3 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets — never commit
 .env
-.../.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.deepseek
+
+# Generated data
+*.db
+*.db-journal
+*.sqlite
 backend/job_embeddings_cache.npz
+jobs_audit_export.csv
+README.old-utf16.txt
+
+# Node
+node_modules/
+dist/
+
+# OS / editors
+.vscode/
+.DS_Store
+Thumbs.db

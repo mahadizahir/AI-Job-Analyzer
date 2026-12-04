@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -109,13 +110,61 @@ def serialize_posting(posting: Posting) -> dict:
     }
 
 
+def is_usable_posting(posting: Posting) -> bool:
+    status = (posting.posting_status or "").strip().lower()
+    check_result = (posting.latest_check_result or "").strip().lower()
+    return status not in ("no_longer_listed", "closed", "expired", "delisted") and check_result not in (
+        "closed", "expired", "broken"
+    )
+
+
+APPLICATION_DEADLINE_PATTERN = re.compile(
+    r"\b(?:apply\s+(?:before|by)|application\s+(?:deadline|closing date)|"
+    r"closing date(?:\s+for applications)?)"
+    r"\s*(?::|-|\bis\b)?\s*\*{0,2}"
+    r"(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4}|"
+    r"\d{1,2}\s+[a-z]+\s+\d{4}|[a-z]+\s+\d{1,2},?\s+\d{4})\b",
+    re.IGNORECASE,
+)
+APPLICATION_DATE_FORMATS = (
+    "%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%m-%d-%Y",
+    "%d %B %Y", "%d %b %Y", "%B %d %Y", "%b %d %Y",
+)
+MALAYSIA_TIME = timezone(timedelta(hours=8))
+
+
+def get_application_deadline(description: str | None) -> date | None:
+    candidates = []
+    for raw_date in APPLICATION_DEADLINE_PATTERN.findall(description or ""):
+        normalized = " ".join(raw_date.replace(",", "").split())
+        for date_format in APPLICATION_DATE_FORMATS:
+            try:
+                candidates.append(datetime.strptime(normalized, date_format).date())
+            except ValueError:
+                continue
+
+    # An ambiguous numeric date may be month-first or day-first.
+    # Keep the listing visible through the latest plausible deadline.
+    return max(candidates, default=None)
+
+
+def is_visible_job(job: Job, *, today: date | None = None) -> bool:
+    deadline = get_application_deadline(job.description)
+    if deadline is not None:
+        today = today or datetime.now(MALAYSIA_TIME).date()
+        if deadline < today:
+            return False
+
+    return not job.postings or any(is_usable_posting(posting) for posting in job.postings)
+
+
 def serialize_postings(postings: list[Posting]) -> list[dict]:
     ranked = sorted(
-        postings,
+        (posting for posting in postings if is_usable_posting(posting)),
         key=lambda p: (
+            bool(p.application_url or p.posting_url),
             p.posting_status == "listed",
             p.latest_check_result == "available",
-            p.latest_check_result not in ("closed", "broken"),
             bool(p.application_url),
             bool(p.posting_url),
             bool(p.location)
@@ -210,24 +259,87 @@ def get_job_embeddings(jobs, job_texts):
     return embeddings
 
 
+RESUME_WORK_TERMS = re.compile(
+    r"\b(?:built|build|develop\w*|design\w*|implement\w*|deploy\w*|maintain\w*|"
+    r"analy[sz]\w*|test\w*|troubleshoot\w*|automat\w*|manage\w*|monitor\w*|"
+    r"investigat\w*|creat\w*|support\w*|configur\w*|resolv\w*)\b",
+    re.IGNORECASE,
+)
+EXPERIENCE_NUMBER_WORDS = (
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+)
+CANDIDATE_EXPERIENCE = re.compile(
+    rf"\b(\d{{1,2}}|{'|'.join(EXPERIENCE_NUMBER_WORDS)})\s+years?\s+(?:of\s+)?"
+    r"(?:professional\s+|relevant\s+|work(?:ing)?\s+)?experience\b",
+    re.IGNORECASE,
+)
+JOB_EXPERIENCE = re.compile(
+    r"\b(?P<years>\d{1,2})(?:\s*[-\u2013\u2014]\s*\d{1,2}|\+)?\s*"
+    r"(?:years?(?:\(s\))?|yrs?\.?)(?:['\u2019])?"
+    r"\s+(?:[a-z][\w/-]*\s+){0,5}experiences?\b",
+    re.IGNORECASE,
+)
+
+
 def build_resume_profile(resume_text, detected_skills=None):
-    """Build a short skills-based profile."""
+    """Put work and project details before the skills list in the embedding input."""
+    lines = [
+        " ".join(line.split())
+        for line in resume_text.splitlines()
+        if len(line.strip()) >= 25 and "@" not in line
+    ]
+    work_lines = [line for line in lines if RESUME_WORK_TERMS.search(line)]
+    context = "\n".join(dict.fromkeys([*lines[:2], *work_lines, *lines]))[:1200]
+    skills = [
+        skill.strip() for skill in detected_skills or []
+        if isinstance(skill, str) and skill.strip()
+    ]
+    return " ".join(filter(None, [context or resume_text, ", ".join(skills[:16])]))
 
-    valid_skills = []
 
-    for skill in detected_skills or []:
-        if isinstance(skill, str) and skill.strip():
-            valid_skills.append(skill.strip())
+def get_candidate_experience(resume_text):
+    """Use an explicit experience claim when the resume provides one."""
+    match = CANDIDATE_EXPERIENCE.search(resume_text)
+    if match:
+        prefix = resume_text[max(0, match.start() - 22):match.start()]
+        if re.search(r"(?:\b(?:over|at least|more than)\s+|(?:\d[.\-\u2013\u2014])\s*)$", prefix, re.IGNORECASE):
+            return None
+        value = match[1].lower()
+        return int(value) if value.isdigit() else EXPERIENCE_NUMBER_WORDS.index(value)
+    if re.search(
+        r"\bno (?:professional|work(?:ing)?) experience(?=[ \t]*[.!?]?[ \t]*$|[.!?])",
+        resume_text,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        return 0
+    return None
 
-    if valid_skills:
-        skills_text = ", ".join(valid_skills)
 
-        return (
-            "Candidate with technical skills and knowledge in "
-            f"{skills_text}."
-        )
+def get_job_experience_requirement(description):
+    """Find the lowest stated minimum when a listing describes multiple levels."""
+    requirements = []
+    text = re.sub(r"\((?!s\))[^()\n]*\)", "", description or "", flags=re.IGNORECASE)
+    for clause in re.split(r"[;\n\u2022]|(?<!\byrs)\.(?=\s|$)|,(?=\s)", text, flags=re.IGNORECASE):
+        if re.search(r"\b(?:preferred|preferably|nice to have|advantage|a plus|"
+                     r"flexible|maximum|up to)\b", clause, re.IGNORECASE):
+            continue
+        if re.search(r"\bencouraged\b", clause, re.IGNORECASE) and not re.search(
+            r"\b(?:junior|entry[- ]level)\b", clause, re.IGNORECASE
+        ):
+            continue
 
-    return resume_text
+        match = JOB_EXPERIENCE.search(clause)
+        if not match:
+            continue
+
+        prefix = clause[:match.start()]
+        suffix = clause[match.end():]
+        if not re.search(r"[a-z]", prefix, re.IGNORECASE) or re.search(
+            r"\b(?:min(?:imum)?|at least|required|requires?|must (?:have|possess))\b",
+            prefix, re.IGNORECASE,
+        ) or re.search(r"\bis required\b", suffix, re.IGNORECASE):
+            requirements.append(int(match["years"]))
+    return min(requirements, default=None)
 
 
 def classify_job_type(job_title):
@@ -391,8 +503,7 @@ def recommend_jobs(
     job_type="all"
 ):
     """
-    Rank eligible jobs using hybrid semantic + skill overlap scoring
-    and return all roles meeting the 50% threshold (up to 20).
+    Rank eligible jobs and include up to two related roles when matches are sparse.
     """
 
     valid_types = ["all", "internship", "entry"]
@@ -411,6 +522,7 @@ def recommend_jobs(
             .order_by(Job.id)
         ).all()
 
+        jobs = [job for job in jobs if is_visible_job(job)]
         if not jobs:
             return []
 
@@ -429,7 +541,7 @@ def recommend_jobs(
         if not eligible_indices:
             return []
 
-        # Build short skills profile
+        # Embed the candidate's work, projects, and skills
         resume_profile = build_resume_profile(
             resume_text,
             detected_skills
@@ -440,7 +552,7 @@ def recommend_jobs(
             resume_profile,
             add_special_tokens=False,
             truncation=True,
-            max_length=180
+            max_length=220
         )
 
         resume_profile = model.tokenizer.decode(
@@ -467,6 +579,7 @@ def recommend_jobs(
         scores = job_embeddings @ resume_embedding
 
         recommendations = []
+        candidate_experience = get_candidate_experience(resume_text)
 
         # Only rank jobs eligible for the chosen filter
         for i in eligible_indices:
@@ -486,11 +599,10 @@ def recommend_jobs(
             else:
                 hybrid_score = semantic_score
 
-            match_tier = (
-                "strong"
-                if hybrid_score >= 0.65
-                else "good"
-            )
+            if candidate_experience is not None:
+                required_experience = get_job_experience_requirement(job.description)
+                if required_experience is not None and candidate_experience < required_experience:
+                    hybrid_score = min(hybrid_score * 0.8, 0.49)
 
             category = classify_job_type(job.job_title)
             serialized_postings = serialize_postings(job.postings)
@@ -525,38 +637,34 @@ def recommend_jobs(
                 "description": job.description,
                 "work_description": job.work_description,
                 "location": job.location or fallback_location,
-                "application_url": job.application_url or fallback_url,
+                "application_url": fallback_url if job.postings else job.application_url,
                 "date_verified": job.date_verified or fallback_date,
                 "postings": serialized_postings,
                 "similarity_score": hybrid_score,
                 "semantic_score": semantic_score,
                 "skill_overlap_score": float(overlap_ratio),
-                "match_tier": match_tier,
                 "matched_skills": matched_skills,
                 "missing_skills": missing_skills,
                 "job_type": category
             })
 
-    # Keep all roles meeting the 50% quality threshold (up to 20 roles)
-    qualified = [
-        job for job in recommendations
-        if job["similarity_score"] >= 0.50
-    ]
+    return select_recommendations(recommendations)
 
-    # Fallback: if a narrow filter yields < 5 above 50%, keep top 5 anyway
-    if len(qualified) < 5:
-        recommendations.sort(
-            key=lambda job: job["similarity_score"],
-            reverse=True
-        )
-        return recommendations[:5]
 
-    qualified.sort(
-        key=lambda job: job["similarity_score"],
-        reverse=True
-    )
+def select_recommendations(recommendations):
+    ranked = sorted(recommendations, key=lambda job: job["similarity_score"], reverse=True)
+    matches = []
+    related = []
 
-    return qualified[:20]
+    for job in ranked:
+        score = job["similarity_score"]
+        if score >= 0.50:
+            tier = "strong" if score >= 0.65 else "good"
+            matches.append({**job, "match_tier": tier})
+        elif score > 0 and len(related) < 2:
+            related.append({**job, "match_tier": "related"})
+
+    return matches[:20] if len(matches) >= 5 else matches + related
 
 
 # Standalone testing

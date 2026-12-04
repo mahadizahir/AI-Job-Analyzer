@@ -103,3 +103,20 @@ class Posting(Base):
     job: Mapped["Job"] = relationship(
         back_populates="postings"
     )
+
+
+class HeadcountPostingJob(Base):
+    __tablename__ = "headcount_posting_jobs"
+
+    api_posting_id: Mapped[str] = mapped_column(
+        ForeignKey("postings.api_posting_id", ondelete="CASCADE"), primary_key=True
+    )
+    provider_job_id: Mapped[str] = mapped_column(String(36), nullable=False)
+
+
+
+class HeadcountJobRecheck(Base):
+    __tablename__ = "headcount_job_rechecks"
+
+    provider_job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    last_attempted_at: Mapped[str] = mapped_column(String(32), nullable=False)

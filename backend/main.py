@@ -1,16 +1,28 @@
+import re
 from io import BytesIO
+from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from openai import OpenAIError
+from pydantic import BaseModel, Field, TypeAdapter
 from pypdf import PdfReader
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.database import engine
-from backend.groq_service import extract_skills
+from backend.deepseek_service import extract_skills
+from backend.explanation_service import answer_match_question, generate_match_explanation
 from backend.models import Base, Job
-from backend.recommender import recommend_jobs, serialize_postings
+from backend.recommender import (
+    CANDIDATE_EXPERIENCE,
+    RESUME_WORK_TERMS,
+    analyze_skill_gap,
+    extract_job_skills,
+    is_visible_job,
+    recommend_jobs,
+    serialize_postings,
+)
 
 
 # Ensure tables exist
@@ -36,6 +48,19 @@ class ExplainMatchRequest(BaseModel):
     company_name: str
     description: str = ""
     matched_skills: list[str] = []
+
+
+class MatchChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class CareerChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=600)
+    history: list[MatchChatMessage] = Field(default_factory=list, max_length=6)
+
+
+CHAT_HISTORY = TypeAdapter(list[MatchChatMessage])
 
 
 def extract_text_from_pdf(file_bytes: bytes) -> dict:
@@ -92,6 +117,9 @@ def get_jobs():
 
         results = []
         for job in jobs:
+            if not is_visible_job(job):
+                continue
+
             serialized_postings = serialize_postings(job.postings)
             primary_posting = (
                 serialized_postings[0] if serialized_postings else None
@@ -124,7 +152,7 @@ def get_jobs():
                 "description": job.description,
                 "work_description": job.work_description,
                 "location": job.location or fallback_location,
-                "application_url": job.application_url or fallback_url,
+                "application_url": fallback_url if job.postings else job.application_url,
                 "date_verified": job.date_verified or fallback_date,
                 "postings": serialized_postings,
             })
@@ -182,17 +210,6 @@ async def upload_resume(
         job_type=job_type,
     )
 
-    for idx, job in enumerate(recommended_jobs):
-        if idx < 5:
-            job["explanation"] = build_match_explanation(
-                detected_skills=detected_skills,
-                job_title=job["job_title"],
-                company_name=job["company_name"],
-                matched_skills=job.get("matched_skills", []),
-            )
-        else:
-            job["explanation"] = None
-
     return {
         "filename": file.filename,
         "total_pages": total_pages,
@@ -211,3 +228,136 @@ def explain_match(payload: ExplainMatchRequest):
         matched_skills=payload.matched_skills,
     )
     return {"explanation": explanation}
+
+@app.post("/jobs/{job_id}/explanation")
+def explain_job(
+    job_id: int,
+    file: UploadFile = File(...),
+    detected_skills: list[str] = Form(default=[]),
+):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
+
+    try:
+        resume_text = extract_text_from_pdf(file.file.read())["text"]
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Could not read the resume PDF.") from exc
+
+    if not resume_text.strip():
+        raise HTTPException(status_code=400, detail="No readable text found in the resume PDF.")
+
+    with Session(engine) as session:
+        job = session.get(Job, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="This job is no longer in the catalog.")
+        title = job.job_title
+        description = job.description or ""
+
+    matched_skills, _, _ = analyze_skill_gap(detected_skills, title, description)
+    try:
+        return generate_match_explanation(resume_text, title, description, matched_skills)
+    except (OpenAIError, ValueError) as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not generate an explanation. Please try again.",
+        ) from exc
+
+
+
+@app.post("/career-chat")
+def career_chat(payload: CareerChatRequest):
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Enter a question.")
+
+    try:
+        return answer_match_question(
+            question,
+            "",
+            [],
+            [turn.model_dump() for turn in payload.history],
+        )
+    except (OpenAIError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Chat could not answer. Please try again.") from exc
+
+
+@app.post("/match-chat")
+def match_chat(
+    file: UploadFile = File(...),
+    question: str = Form(min_length=1, max_length=600),
+    job_ids: list[int] = Form(...),
+    history: str = Form(default="[]", max_length=20000),
+):
+    question = question.strip()
+    if not question or not 1 <= len(job_ids) <= 5 or any(job_id <= 0 for job_id in job_ids):
+        raise HTTPException(status_code=400, detail="Enter a question and select up to five jobs.")
+
+    try:
+        turns = CHAT_HISTORY.validate_json(history)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid chat history.") from exc
+
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF resumes are supported.")
+
+    try:
+        resume_text = extract_text_from_pdf(file.file.read())["text"]
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Could not read the resume PDF.") from exc
+
+    if not resume_text.strip():
+        raise HTTPException(status_code=400, detail="No readable text found in the resume PDF.")
+
+    with Session(engine) as session:
+        saved_jobs = {
+            job.id: job
+            for job in session.scalars(select(Job).where(Job.id.in_(job_ids)).options(selectinload(Job.postings)))
+        }
+        job_context = []
+        for job_id in dict.fromkeys(job_ids):
+            job = saved_jobs.get(job_id)
+            if job is None:
+                continue
+
+            application_checks = [
+                posting["latest_checked_at"]
+                for posting in serialize_postings(job.postings)
+                if posting["latest_check_result"] == "available"
+                and posting["latest_checked_at"]
+                and (posting["application_url"] or posting["posting_url"])
+            ]
+            description = " ".join((job.description or "").split())
+            if len(description) > 6000:
+                description = description[:4200] + " [...] " + description[-1800:]
+            job_context.append({
+                "id": job.id,
+                "title": job.job_title,
+                "company": job.company_name,
+                "location": job.location,
+                "description": description,
+                "listed_in_app": is_visible_job(job),
+                "last_successful_link_check": max(application_checks, default=None),
+            })
+
+    if not job_context:
+        raise HTTPException(status_code=404, detail="The selected jobs are no longer in the catalog.")
+
+    resume_lines = [
+        " ".join(line.split())[:450]
+        for line in resume_text.splitlines()
+        if "@" not in line and not re.search(r"https?://|\b(?:phone|mobile|tel)\s*:", line, re.I)
+        and (
+            RESUME_WORK_TERMS.search(line)
+            or CANDIDATE_EXPERIENCE.search(line)
+            or extract_job_skills("", line)
+        )
+    ]
+    try:
+        return answer_match_question(
+            question,
+            "\n".join(dict.fromkeys(resume_lines))[:6000],
+            job_context,
+            [turn.model_dump() for turn in turns[-6:]],
+        )
+    except (OpenAIError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Chat could not answer. Please try again.") from exc

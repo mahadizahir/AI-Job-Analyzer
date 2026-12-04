@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from backend.database import engine
 from backend.models import Job
-from backend.groq_service import generate_work_description
+from backend.deepseek_service import generate_work_description
 
 
 def generate_all_work_descriptions():

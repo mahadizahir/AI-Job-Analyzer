@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 
 const API_BASE = "http://127.0.0.1:8000";
@@ -29,6 +29,46 @@ function normalizeLocation(location) {
   }
 
   return uniqueParts.join(", ");
+}
+
+const MALAYSIAN_REGIONS = {
+  Johor: ["johor bahru", "kulai", "senai"],
+  Kedah: ["kulim", "lunas"],
+  Kelantan: [],
+  Melaka: ["malacca"],
+  "Negeri Sembilan": ["seremban"],
+  Pahang: [],
+  "Pulau Pinang": ["penang", "pulau pinang (penang)", "batu kawan", "bayan lepas", "george town", "perai", "simpang ampat"],
+  Perak: ["ipoh"],
+  Perlis: [],
+  Sabah: [],
+  Sarawak: ["kuching"],
+  Selangor: [
+    "selangor darul ehsan", "selangor darul ehsa", "ara damansara", "bandar sunway",
+    "cyberjaya", "damansara utama", "klang", "petaling jaya", "puchong", "rawang",
+    "shah alam", "subang", "subang jaya", "tanjung karang", "telok panglima garang"
+  ],
+  Terengganu: [],
+  "Kuala Lumpur": [
+    "bandar kuala lumpur", "federal territory of kuala lumpur",
+    "wilayah persekutuan kuala lumpur", "kl gateway", "kerinchi", "menara affin",
+    "menara maxis", "trx"
+  ],
+  Labuan: ["federal territory of labuan", "wilayah persekutuan labuan"],
+  Putrajaya: ["federal territory of putrajaya", "wilayah persekutuan putrajaya"]
+};
+
+const REGION_BY_LOCATION = new Map(
+  Object.entries(MALAYSIAN_REGIONS).flatMap(([region, aliases]) =>
+    [region.toLowerCase(), ...aliases].map((alias) => [alias, region])
+  )
+);
+
+function getMalaysianRegion(location) {
+  const parts = location.toLowerCase().split(",").map((part) =>
+    part.trim().replace(/^mys\s*-\s*|\s*-$/g, "")
+  );
+  return parts.map((part) => REGION_BY_LOCATION.get(part)).find(Boolean);
 }
 
 function normalizeUrl(url) {
@@ -139,24 +179,36 @@ function getUniqueLocations(job, postings) {
   );
 }
 
-function getFreshnessDate(job, postings) {
+function getPostingDate(job) {
   const candidates = [];
 
-  for (const p of postings) {
-    if (p.source_posted_at) candidates.push(p.source_posted_at.slice(0, 10));
-    else if (p.first_seen_at) candidates.push(p.first_seen_at.slice(0, 10));
-    else if (p.latest_checked_at) candidates.push(p.latest_checked_at.slice(0, 10));
+  for (const posting of job.postings || []) {
+    if (posting.source_posted_at) {
+      candidates.push({ label: "Posted", date: posting.source_posted_at.slice(0, 10) });
+    } else if (posting.first_seen_at) {
+      candidates.push({ label: "First seen", date: posting.first_seen_at.slice(0, 10) });
+    } else if (posting.latest_checked_at) {
+      candidates.push({ label: "Last checked", date: posting.latest_checked_at.slice(0, 10) });
+    }
   }
 
   if (job.date_verified) {
-    candidates.push(job.date_verified.slice(0, 10));
+    candidates.push({ label: "Last checked", date: job.date_verified.slice(0, 10) });
   }
 
-  if (candidates.length === 0) {
-    return "";
-  }
+  return candidates.sort((a, b) => b.date.localeCompare(a.date))[0];
+}
 
-  return candidates.sort().reverse()[0];
+function getAvailableLinkCheckDate(postings) {
+  return (postings || [])
+    .filter((posting) =>
+      posting.latest_check_result?.trim().toLowerCase() === "available" &&
+      (posting.application_url || posting.posting_url) &&
+      posting.latest_checked_at
+    )
+    .map((posting) => posting.latest_checked_at.slice(0, 10))
+    .sort()
+    .at(-1);
 }
 
 function toPercent(score) {
@@ -166,42 +218,18 @@ function toPercent(score) {
   return Math.max(0, Math.min(100, Math.round(score * 100)));
 }
 
-function getTierBadge(score) {
-  const pct = toPercent(score);
-  if (pct >= 65) {
-    return { label: "Strong Match", className: "badge badge-green" };
-  }
-  return { label: "Good Match", className: "badge badge-blue" };
+function getMatchTier(job) {
+  if (job.match_tier) return job.match_tier;
+  if (job.similarity_score >= 0.65) return "strong";
+  if (job.similarity_score >= 0.50) return "good";
+  return "related";
 }
 
-function formatRationaleText(explanation, jobTitle, companyName) {
-  if (!explanation) return "";
-
-  let cleaned = explanation.trim();
-
-  if (jobTitle) {
-    const escapedTitle = jobTitle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    cleaned = cleaned.replace(
-      new RegExp(`\\s*(?:for|to|of)\\s+${escapedTitle}`, "gi"),
-      ""
-    );
-  }
-
-  if (companyName) {
-    const escapedCompany = companyName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    cleaned = cleaned.replace(
-      new RegExp(`\\s*(?:at|with|for)\\s+${escapedCompany}`, "gi"),
-      ""
-    );
-  }
-
-  cleaned = cleaned
-    .replace(/\s+([.,;:])/g, "$1")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-
-  return cleaned;
-}
+const MATCH_BADGES = {
+  strong: { label: "Strong Match", className: "badge badge-green" },
+  good: { label: "Good Match", className: "badge badge-blue" },
+  related: { label: "Related Role", className: "badge" }
+};
 
 /* ==========================================
    MINIMALIST SVG ICONS (1.75px STROKE)
@@ -316,9 +344,10 @@ function JobCard({
     () => getUniqueLocations(job, postings),
     [job, postings]
   );
-  const freshness = useMemo(
-    () => getFreshnessDate(job, postings),
-    [job, postings]
+  const postingDate = getPostingDate(job);
+  const availableLinkCheckDate = getAvailableLinkCheckDate(job.postings);
+  const showPostingDate = postingDate && (
+    postingDate.label !== "Last checked" || postingDate.date !== availableLinkCheckDate
   );
 
   const inferredType =
@@ -334,71 +363,60 @@ function JobCard({
 
   const hasScore = typeof job.similarity_score === "number";
   const matchPercent = hasScore ? toPercent(job.similarity_score) : null;
-  const tierBadge = hasScore ? getTierBadge(job.similarity_score) : null;
+  const tierBadge = hasScore ? MATCH_BADGES[getMatchTier(job)] : null;
 
-  const hasBreakdown =
-    typeof job.semantic_score === "number" &&
-    typeof job.skill_overlap_score === "number";
-
-  const contextPercent = hasBreakdown ? toPercent(job.semantic_score) : null;
-  const skillsPercent = hasBreakdown
-    ? toPercent(job.skill_overlap_score)
-    : null;
-
-  const scoreTooltip = hasBreakdown
-    ? `Overall Match: ${matchPercent}% (75% Role Context: ${contextPercent}% + 25% Skill Overlap: ${skillsPercent}%)`
-    : "Overall match score";
-
-  const displayRationale = useMemo(
-    () =>
-      formatRationaleText(job.explanation, job.job_title, job.company_name),
-    [job.explanation, job.job_title, job.company_name]
-  );
+  const companyInitials = (job.company_name || "").trim().split(/\s+/)
+    .slice(0, 2).map((word) => word[0] || "").join("").toUpperCase();
+  const hasSkillData = Array.isArray(job.matched_skills) || Array.isArray(job.missing_skills);
+  const hasMissingSkills = Boolean(job.missing_skills?.length);
 
   return (
     <article className="job-card">
-      {/* 1. Job Header & 2. Match Score */}
-      <div className="job-card-header">
+      <header className="job-card-header">
         <div className="job-card-identity">
-          <div className="job-title-row">
-            {rank !== null && <span className="job-rank-tag">#{rank}</span>}
-            <h3 className="job-title">{job.job_title}</h3>
+          <div className="job-company-mark" aria-hidden="true">
+            {companyInitials || <Icon name="briefcase" size={19} />}
           </div>
+          <div className="job-card-heading">
+            <div className="job-title-row">
+              {rank !== null && <span className="job-rank-tag">#{rank}</span>}
+              <h3 className="job-title">{job.job_title}</h3>
+            </div>
 
-          <div className="job-meta-row">
-            <span className="job-company">{job.company_name}</span>
+            <div className="job-meta-row">
+              <span className="job-company">{job.company_name}</span>
+              {locations.length > 0 && (
+                <>
+                  <span className="meta-divider" aria-hidden="true">{"\u00b7"}</span>
+                  <span className="job-meta-item">{locations.join(", ")}</span>
+                </>
+              )}
+              {showPostingDate && (
+                <>
+                  <span className="meta-divider" aria-hidden="true">{"\u00b7"}</span>
+                  <span className="job-meta-muted">{postingDate.label} {postingDate.date}</span>
+                </>
+              )}
+              {availableLinkCheckDate && (
+                <>
+                  <span className="meta-divider" aria-hidden="true">{"\u00b7"}</span>
+                  <span className="job-meta-muted">Application link checked {availableLinkCheckDate}</span>
+                </>
+              )}
+            </div>
 
-            {locations.length > 0 && (
-              <>
-                <span className="meta-divider" aria-hidden="true">·</span>
-                <span className="job-meta-item">{locations.join(", ")}</span>
-              </>
-            )}
-
-            <span className="meta-divider" aria-hidden="true">·</span>
-            <span className={roleBadge.className}>{roleBadge.label}</span>
-
-            {tierBadge && (
-              <>
-                <span className="meta-divider" aria-hidden="true">·</span>
-                <span className={tierBadge.className}>{tierBadge.label}</span>
-              </>
-            )}
-
-            {freshness && (
-              <>
-                <span className="meta-divider" aria-hidden="true">·</span>
-                <span className="job-meta-muted">Updated {freshness}</span>
-              </>
-            )}
+            <div className="job-card-badges">
+              <span className={roleBadge.className}>{roleBadge.label}</span>
+              {tierBadge && <span className={tierBadge.className}>{tierBadge.label}</span>}
+            </div>
           </div>
         </div>
 
         {hasScore && (
-          <aside className="score-box" title={scoreTooltip} aria-label={scoreTooltip}>
+          <aside className="score-box" aria-label="Resume alignment ranking score">
             <div className="score-box-top">
-              <span className="score-box-label">Match Score</span>
-              <span className="score-box-value">{matchPercent}%</span>
+              <span className="score-box-label">Ranking score</span>
+              <span className="score-box-value">{matchPercent}/100</span>
             </div>
             <div className="score-progress-track">
               <div
@@ -406,23 +424,14 @@ function JobCard({
                 style={{ width: `${matchPercent}%` }}
               />
             </div>
-            {hasBreakdown && (
-              <div className="score-box-meta">
-                <span>Context {contextPercent}%</span>
-                <span aria-hidden="true">·</span>
-                <span>Skills {skillsPercent}%</span>
-              </div>
-            )}
           </aside>
         )}
-      </div>
+      </header>
 
-      {/* 3. Skills Section */}
-      {(Array.isArray(job.matched_skills) ||
-        Array.isArray(job.missing_skills)) && (
-        <div className="job-skills-grid">
-          <div className="job-skills-col">
-            <div className="job-section-label">Matched skills</div>
+      {hasSkillData && (
+        <div className={hasMissingSkills ? "job-skills-grid has-skill-gaps" : "job-skills-grid"}>
+          <div>
+            <h4 className="job-section-label">Matched skills</h4>
             {job.matched_skills?.length > 0 ? (
               <div className="skills-wrap">
                 {job.matched_skills.map((skill) => (
@@ -433,15 +442,12 @@ function JobCard({
                 ))}
               </div>
             ) : (
-              <span className="job-empty-hint">
-                Aligned through broader role context
-              </span>
+              <span className="job-empty-hint">No exact skill matches found</span>
             )}
           </div>
-
-          <div className="job-skills-col">
-            <div className="job-section-label">Skills to highlight or build</div>
-            {job.missing_skills?.length > 0 ? (
+          {hasMissingSkills && (
+            <div>
+              <h4 className="job-section-label">Skills to highlight or build</h4>
               <div className="skills-wrap">
                 {job.missing_skills.map((skill) => (
                   <span className="skill-chip missing" key={skill}>
@@ -450,23 +456,25 @@ function JobCard({
                   </span>
                 ))}
               </div>
-            ) : (
-              <span className="job-empty-hint">
-                No missing technical skills detected
-              </span>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
 
-      {/* 4. AI Match Rationale */}
-      {displayRationale ? (
+      {/* 4. Why this role appeared */}
+      {job.explanation ? (
         <div className="ai-rationale">
           <div className="ai-rationale-header">
             <Icon name="sparkles" size={13} />
-            <span>AI Match Rationale</span>
+            <span>Why this role appeared</span>
           </div>
-          <p className="ai-rationale-body">{displayRationale}</p>
+          <p className="ai-rationale-body">{job.explanation}</p>
+          {job.whatToCheck && (
+            <p className="ai-rationale-body ai-rationale-check">
+              <strong>What to check</strong>
+              {job.whatToCheck}
+            </p>
+          )}
         </div>
       ) : (
         hasScore &&
@@ -480,9 +488,10 @@ function JobCard({
             >
               <Icon name="sparkles" size={13} />
               {isGeneratingExplanation
-                ? "Generating rationale..."
-                : "Generate AI Rationale"}
+                ? "Checking your résumé and the listing..."
+                : "Why this role appeared"}
             </button>
+            {job.explanationError && <p role="alert">{job.explanationError}</p>}
           </div>
         )
       )}
@@ -492,7 +501,10 @@ function JobCard({
         <div className="job-details-group">
           {workItems.length > 0 && (
             <div className="job-responsibilities">
-              <div className="job-section-label">Key responsibilities</div>
+              <h4 className="job-section-label job-section-heading">
+                <Icon name="briefcase" size={15} />
+                Key responsibilities
+              </h4>
               <ul className="work-list">
                 {workItems.map((item, idx) => (
                   <li key={idx}>{item.replace(/^[-•*]\s*/, "")}</li>
@@ -504,7 +516,10 @@ function JobCard({
           {job.description && (
             <details className="job-accordion">
               <summary className="job-accordion-trigger">
-                <span>Full job description</span>
+                <span className="job-section-heading">
+                  <Icon name="file" size={15} />
+                  Full job description
+                </span>
                 <span className="job-accordion-chevron" aria-hidden="true">
                   <svg
                     width="14"
@@ -528,11 +543,10 @@ function JobCard({
 
       {/* 6. Compact Application Section */}
       <div className="job-apply-section">
-        <div className="job-section-label">
-          {postings.length > 1
-            ? `Application channels (${postings.length})`
-            : "Application channel"}
-        </div>
+        <h4 className="job-section-label job-section-heading">
+          <Icon name="external" size={15} />
+          {postings.length > 1 ? `Application links (${postings.length})` : "How to apply"}
+        </h4>
 
         {postings.length > 0 ? (
           <div className="posting-list">
@@ -600,7 +614,7 @@ function JobCard({
           </div>
         ) : (
           <div className="posting-unverified">
-            Direct application link has not been verified for this listing yet.
+            This listing has no application link.
           </div>
         )}
       </div>
@@ -612,8 +626,176 @@ function JobCard({
    MAIN APPLICATION
    ========================================== */
 
+function CareerChat({ jobs, resumeFile, isOpen }) {
+  const hasMatches = Boolean(resumeFile && jobs.length);
+  const [selectedIds, setSelectedIds] = useState(() => jobs.slice(0, 5).map((job) => job.id));
+  const [messages, setMessages] = useState([]);
+  const [question, setQuestion] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const threadRef = useRef(null);
+  const questionRef = useRef(null);
+  const suggestedQuestions = hasMatches
+    ? [
+        selectedIds.length > 1 ? "Which role fits my experience best?" : "How well does this role fit my experience?",
+        selectedIds.length > 1 ? "Compare the top two roles" : "What should I check before applying?"
+      ]
+    : ["What skills do I need for data analytics?", "How can I improve my résumé?"];
+
+  useEffect(() => {
+    const thread = threadRef.current;
+    if (isOpen && thread) thread.scrollTop = thread.scrollHeight;
+  }, [isOpen, messages]);
+
+  function toggleJob(jobId) {
+    setSelectedIds((ids) => ids.includes(jobId)
+      ? ids.filter((id) => id !== jobId)
+      : [...ids, jobId]);
+    setMessages([]);
+    setError("");
+  }
+
+  async function ask(event) {
+    event.preventDefault();
+    const text = question.trim();
+    if (!text || (hasMatches && !selectedIds.length) || pending) return;
+
+    const history = messages.slice(-6).map(({ role, text: messageText }) => ({
+      role, text: messageText.slice(0, 1500)
+    }));
+
+    setPending(true);
+    setError("");
+    try {
+      let response;
+      if (hasMatches) {
+        const formData = new FormData();
+        formData.append("file", resumeFile);
+        formData.append("question", text);
+        formData.append("history", JSON.stringify(history));
+        selectedIds.forEach((id) => formData.append("job_ids", id));
+        response = await fetch(`${API_BASE}/match-chat`, { method: "POST", body: formData });
+      } else {
+        response = await fetch(`${API_BASE}/career-chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question: text, history })
+        });
+      }
+      const data = await response.json();
+      if (!response.ok || !data.answer) {
+        throw new Error(typeof data.detail === "string" ? data.detail : "Could not answer your question.");
+      }
+
+      setMessages((previous) => [
+        ...previous,
+        { role: "user", text },
+        { role: "assistant", text: data.answer, jobIds: data.job_ids || [] }
+      ]);
+      setQuestion("");
+    } catch (err) {
+      setError(err.message || "Could not answer your question.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div className="match-chat-content">
+      {hasMatches && (
+        <details className="match-chat-scope">
+          <summary>{selectedIds.length} of {jobs.length} roles selected</summary>
+          <p>Select up to five roles. Changing the selection starts a new conversation.</p>
+          <fieldset disabled={pending} aria-label="Roles to include">
+            {jobs.map((job) => {
+              const checked = selectedIds.includes(job.id);
+              return (
+                <label key={job.id}>
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={!checked && selectedIds.length === 5}
+                    onChange={() => toggleJob(job.id)}
+                  />
+                  <span>{job.job_title} <small>{job.company_name}</small></span>
+                </label>
+              );
+            })}
+          </fieldset>
+        </details>
+      )}
+
+      {messages.length > 0 ? (
+        <div className="match-chat-thread" ref={threadRef} role="log" aria-label="Conversation">
+          {messages.map((message, index) => (
+            <div className={`match-chat-message ${message.role}`} key={index}>
+              <strong>{message.role === "user" ? "You" : "Career Assistant"}</strong>
+              <p>{message.text}</p>
+              {message.jobIds?.length > 0 && (
+                <ul className="match-chat-sources" aria-label="Listings referenced">
+                  {message.jobIds.map((id) => {
+                    const job = jobs.find((item) => item.id === id);
+                    return job && <li key={id}>{job.job_title} ({job.company_name})</li>;
+                  })}
+                </ul>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="chat-welcome">
+          <span className="chat-avatar" aria-hidden="true"><Icon name="sparkles" size={21} /></span>
+          <h3>{hasMatches ? "Compare your matches" : "How can I help?"}</h3>
+          <p>{hasMatches ? "Compare responsibilities, skills, and experience." : "Ask about tech roles, skills, or your job search."}</p>
+          <div className="chat-suggestions">
+            {suggestedQuestions.map((prompt) => (
+              <button key={prompt} type="button" disabled={pending} onClick={() => {
+                setQuestion(prompt);
+                questionRef.current?.focus();
+              }}>
+                {prompt}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <form onSubmit={ask} className="match-chat-form">
+        <label htmlFor="match-chat-question">Your question</label>
+        {hasMatches && (
+          <span className="match-chat-status">DeepSeek uses excerpts from your résumé and the selected listings.</span>
+        )}
+        <textarea
+          id="match-chat-question"
+          ref={questionRef}
+          value={question}
+          onChange={(event) => setQuestion(event.target.value)}
+          maxLength={600}
+          rows={2}
+          disabled={pending}
+          placeholder={hasMatches ? "Which role fits my experience best?" : "What skills should I learn for data analytics?"}
+        />
+        {error && <p className="alert-error" role="alert">{error}</p>}
+        {pending && <span className="match-chat-status" role="status">Preparing your answer...</span>}
+        <button className="btn btn-primary btn-sm" disabled={pending || !question.trim() || (hasMatches && !selectedIds.length)}>
+          Send question
+        </button>
+      </form>
+    </div>
+  );
+}
+
 function App() {
   const [activeNav, setActiveNav] = useState("overview");
+  const [chatMode, setChatMode] = useState("general");
+  const [chatOpen, setChatOpen] = useState(false);
+  const chatLauncherRef = useRef(null);
+  const chatCloseRef = useRef(null);
+  const chatOpenerRef = useRef(null);
+
+  useEffect(() => {
+    if (chatOpen) chatCloseRef.current?.focus({ preventScroll: true });
+  }, [chatOpen]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [jobs, setJobs] = useState([]);
@@ -628,6 +810,7 @@ function App() {
   const [visibleCount, setVisibleCount] = useState(12);
 
   const fileInputRef = useRef(null);
+  const analysisSequence = useRef(0);
   const [isDragging, setIsDragging] = useState(false);
   const [resumeFile, setResumeFile] = useState(null);
   const [jobTypePref, setJobTypePref] = useState("all");
@@ -671,7 +854,8 @@ function App() {
     let totalLinks = 0;
     let internshipCount = 0;
     let entryCount = 0;
-    const locationCounts = new Map();
+    const locations = new Set();
+    const regionCounts = new Map(Object.keys(MALAYSIAN_REGIONS).map((region) => [region, 0]));
 
     for (const job of jobs) {
       const postings = getDeduplicatedPostings(job);
@@ -681,27 +865,25 @@ function App() {
       if (roleType === "internship") internshipCount += 1;
       if (roleType === "entry") entryCount += 1;
 
-      const locs = getUniqueLocations(job, postings);
-      for (const loc of locs) {
-        const region = loc.split(",")[0].trim();
-        if (region) {
-          locationCounts.set(region, (locationCounts.get(region) || 0) + 1);
-        }
+      const jobLocations = getUniqueLocations(job, postings);
+      jobLocations.forEach((location) => locations.add(location.split(",")[0].trim()));
+
+      const regions = new Set(jobLocations.map(getMalaysianRegion).filter(Boolean));
+      for (const region of regions) {
+        regionCounts.set(region, regionCounts.get(region) + 1);
       }
     }
 
-    const topLocations = Array.from(locationCounts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 5);
-
-    const allLocations = Array.from(locationCounts.keys()).sort();
+    const hiringRegions = Array.from(regionCounts.entries())
+      .sort(([regionA, countA], [regionB, countB]) => countB - countA || regionA.localeCompare(regionB));
+    const allLocations = Array.from(locations).sort();
 
     return {
       totalJobs: jobs.length,
       totalLinks,
       internshipCount,
       entryCount,
-      topLocations,
+      hiringRegions,
       allLocations
     };
   }, [jobs]);
@@ -720,21 +902,19 @@ function App() {
 
   const recommendationTiers = useMemo(() => {
     const list = analysisResult?.recommendedJobs || [];
-    const strong = list.filter((j) => toPercent(j.similarity_score) >= 65);
-    const good = list.filter((j) => toPercent(j.similarity_score) < 65);
-
-    const visible =
-      tierFilter === "strong"
-        ? strong
-        : tierFilter === "good"
-        ? good
-        : list;
+    const strong = list.filter((job) => getMatchTier(job) === "strong");
+    const good = list.filter((job) => getMatchTier(job) === "good");
+    const related = list.filter((job) => getMatchTier(job) === "related");
+    const matches = [...strong, ...good];
+    const visible = tierFilter === "all" ? matches
+      : tierFilter === "strong" ? strong : good;
 
     return {
-      allCount: list.length,
+      allCount: matches.length,
       strongCount: strong.length,
       goodCount: good.length,
-      visible
+      visible,
+      related
     };
   }, [analysisResult, tierFilter]);
 
@@ -830,7 +1010,10 @@ function App() {
         throw new Error(data.detail || "Resume analysis failed.");
       }
 
+      analysisSequence.current += 1;
       setAnalysisResult({
+        id: analysisSequence.current,
+        resumeFile,
         filename: data.filename || resumeFile.name,
         totalPages: data.total_pages || 1,
         selectedJobType: data.selected_job_type || jobTypePref,
@@ -849,39 +1032,58 @@ function App() {
 
     setExplainingJobId(targetJob.id);
 
-    try {
-      const res = await fetch(`${API_BASE}/explain-match`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          detected_skills: analysisResult.detectedSkills,
-          job_title: targetJob.job_title,
-          company_name: targetJob.company_name,
-          description: targetJob.description || "",
-          matched_skills: targetJob.matched_skills || []
-        })
-      });
+    function updateExplanation(fields) {
+      setAnalysisResult((previous) => {
+        if (previous !== analysisResult) return previous;
 
+        return {
+          ...previous,
+          recommendedJobs: previous.recommendedJobs.map((job) =>
+            job.id === targetJob.id ? { ...job, ...fields } : job
+          )
+        };
+      });
+    }
+
+    try {
+      const formData = new FormData();
+      formData.append("file", analysisResult.resumeFile);
+      for (const skill of analysisResult.detectedSkills) {
+        formData.append("detected_skills", skill);
+      }
+
+      const res = await fetch(`${API_BASE}/jobs/${targetJob.id}/explanation`, {
+        method: "POST",
+        body: formData
+      });
       const data = await res.json();
 
-      if (res.ok && data.explanation) {
-        setAnalysisResult((prev) => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            recommendedJobs: prev.recommendedJobs.map((j) =>
-              j.id === targetJob.id
-                ? { ...j, explanation: data.explanation }
-                : j
-            )
-          };
-        });
+      if (!res.ok || !data.explanation) {
+        throw new Error(typeof data.detail === "string" ? data.detail : "Could not generate an explanation.");
       }
-    } catch {
-      // Silently ignore transient rationale errors
+
+      updateExplanation({
+        explanation: data.explanation,
+        whatToCheck: data.what_to_check,
+        explanationError: ""
+      });
+    } catch (error) {
+      updateExplanation({ explanationError: error.message });
     } finally {
       setExplainingJobId(null);
     }
+  }
+
+  function openChat(opener, mode = chatMode) {
+    if (!chatOpen) chatOpenerRef.current = opener;
+    setChatMode(mode);
+    setChatOpen(true);
+  }
+
+  function closeChat() {
+    setChatOpen(false);
+    const opener = chatOpenerRef.current;
+    (opener?.isConnected ? opener : chatLauncherRef.current)?.focus({ preventScroll: true });
   }
 
   function navigateTo(view) {
@@ -905,6 +1107,9 @@ function App() {
       badge: stats.totalJobs > 0 ? stats.totalJobs : null
     }
   ];
+
+  const hasJobMatches = Boolean(analysisResult?.recommendedJobs.length);
+  const matchChatAnalysis = chatMode === "matches" && hasJobMatches ? analysisResult : null;
 
   const currentNavTitle =
     navItems.find((item) => item.id === activeNav)?.label || "Overview";
@@ -931,12 +1136,13 @@ function App() {
 
         <div className="sidebar-section">
           <div className="sidebar-section-label">Workspace</div>
-          <nav className="nav-list">
+          <nav className="nav-list" aria-label="Main navigation">
             {navItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
                 className={`nav-item ${activeNav === item.id ? "active" : ""}`}
+                aria-current={activeNav === item.id ? "page" : undefined}
                 onClick={() => navigateTo(item.id)}
               >
                 <span className="nav-item-left">
@@ -971,7 +1177,7 @@ function App() {
               <>
                 <div className="resume-mini-value">No resume analyzed</div>
                 <div className="resume-mini-meta">
-                  Upload a PDF to unlock matches
+                  Upload a PDF to find matching jobs
                 </div>
               </>
             )}
@@ -992,7 +1198,7 @@ function App() {
             </button>
 
             <div className="topbar-breadcrumb">
-              <span className="breadcrumb-root">AI Job Analyzer</span>
+              <span className="breadcrumb-root">CareerLens</span>
               <span className="breadcrumb-sep">/</span>
               <span className="breadcrumb-current">{currentNavTitle}</span>
             </div>
@@ -1004,8 +1210,8 @@ function App() {
                 className={`status-dot ${analysisResult ? "ready" : ""}`}
               />
               {analysisResult
-                ? `${analysisResult.detectedSkills.length} Skills Indexed`
-                : "Awaiting Resume"}
+                ? `${analysisResult.detectedSkills.length} skills found`
+                : "No résumé yet"}
             </span>
 
             {activeNav !== "analyzer" && (
@@ -1015,7 +1221,7 @@ function App() {
                 onClick={() => navigateTo("analyzer")}
               >
                 <Icon name="upload" size={14} />
-                {analysisResult ? "Re-analyze Resume" : "Upload Resume"}
+                {analysisResult ? "Analyze again" : "Upload PDF"}
               </button>
             )}
           </div>
@@ -1030,31 +1236,21 @@ function App() {
 
           {activeNav === "overview" && (
             <div>
-              <div className="page-header">
-                <div>
-                  <h1 className="page-title">Career Discovery Overview</h1>
-                  <p className="page-description">
-                    Real-time snapshot of indexed Malaysian IT roles, verified
-                    application channels, and your resume match readiness.
-                  </p>
+              <section className="overview-hero" aria-labelledby="overview-title">
+                <div className="overview-hero-content">
+                  <h1 id="overview-title">Find your next tech role.</h1>
+                  <p>Explore Malaysian tech jobs or upload your résumé to see which roles fit your skills and experience.</p>
+                  <div className="overview-actions">
+                    <button type="button" className="btn btn-primary" onClick={() => navigateTo("analyzer")}>
+                      <Icon name="upload" size={16} />
+                      Analyze résumé
+                    </button>
+                    <button type="button" className="btn btn-secondary" onClick={() => navigateTo("jobs")}>
+                      Browse jobs
+                    </button>
+                  </div>
                 </div>
-                <div style={{ display: "flex", gap: "10px" }}>
-                  <button
-                    type="button"
-                    className="btn btn-secondary"
-                    onClick={() => navigateTo("jobs")}
-                  >
-                    Browse All Roles
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => navigateTo("analyzer")}
-                  >
-                    Analyze Resume
-                  </button>
-                </div>
-              </div>
+              </section>
 
               <div className="kpi-grid">
                 <div className="kpi-card">
@@ -1117,43 +1313,24 @@ function App() {
                 </div>
               </div>
 
-              <div className="dashboard-grid">
-                <div className="card">
-                  <div className="card-header">
-                    <div>
-                      <h2 className="card-title">
-                        {analysisResult
-                          ? "Qualified AI Recommendations"
-                          : "Recently Indexed Roles"}
-                      </h2>
-                      <p className="card-subtitle">
-                        {analysisResult
-                          ? `${analysisResult.recommendedJobs.length} roles matched above 50% threshold`
-                          : "Latest software, AI, and engineering openings in SQLite"}
-                      </p>
+              <div className={analysisResult ? "dashboard-grid" : "dashboard-grid dashboard-grid-empty"}>
+                {analysisResult && (
+                  <div className="card">
+                    <div className="card-header">
+                      <div>
+                        <h2 className="card-title">Résumé recommendations</h2>
+                        <p className="card-subtitle">
+                          {analysisResult.recommendedJobs.length} results
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => navigateTo("analyzer")}
+                      >
+                        View results
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() =>
-                        navigateTo(analysisResult ? "analyzer" : "jobs")
-                      }
-                    >
-                      View all
-                    </button>
-                  </div>
-
-                  {loadingJobs ? (
-                    <div className="job-stack">
-                      {[1, 2, 3].map((n) => (
-                        <div
-                          key={n}
-                          className="skeleton"
-                          style={{ height: "78px" }}
-                        />
-                      ))}
-                    </div>
-                  ) : analysisResult ? (
                     <div className="job-stack">
                       {analysisResult.recommendedJobs
                         .slice(0, 3)
@@ -1169,7 +1346,7 @@ function App() {
                               </div>
                               <div className="posting-status">
                                 {job.company_name} ·{" "}
-                                {toPercent(job.similarity_score)}% Match ·{" "}
+                                {toPercent(job.similarity_score)}/100 ranking score ·{" "}
                                 {job.matched_skills?.length || 0} matched skills
                               </div>
                             </div>
@@ -1183,39 +1360,8 @@ function App() {
                           </div>
                         ))}
                     </div>
-                  ) : (
-                    <div className="job-stack">
-                      {[...jobs]
-                        .sort((a, b) => (b.id || 0) - (a.id || 0))
-                        .slice(0, 4)
-                        .map((job) => {
-                          const postings = getDeduplicatedPostings(job);
-                          const locs = getUniqueLocations(job, postings);
-                          return (
-                            <div
-                              key={job.id}
-                              className="posting-row"
-                              style={{ backgroundColor: "var(--bg-surface)" }}
-                            >
-                              <div className="posting-meta">
-                                <div className="posting-source">
-                                  {job.job_title}
-                                </div>
-                                <div className="posting-status">
-                                  {job.company_name}
-                                  {locs[0] ? ` · ${locs[0]}` : ""}
-                                </div>
-                              </div>
-                              <span className="badge">
-                                {postings.length}{" "}
-                                {postings.length === 1 ? "link" : "links"}
-                              </span>
-                            </div>
-                          );
-                        })}
-                    </div>
-                  )}
-                </div>
+                  </div>
+                )}
 
                 <div
                   style={{
@@ -1281,7 +1427,7 @@ function App() {
                           onClick={() => navigateTo("analyzer")}
                         >
                           View All {analysisResult.recommendedJobs.length}{" "}
-                          Qualified Matches
+                          Results
                         </button>
                       </div>
                     ) : (
@@ -1314,28 +1460,28 @@ function App() {
                       <div>
                         <h2 className="card-title">Top Hiring Locations</h2>
                         <p className="card-subtitle">
-                          Distribution across indexed postings
+                          Roles by Malaysian state and federal territory
                         </p>
                       </div>
                     </div>
 
-                    {stats.topLocations.length > 0 ? (
+                    {stats.totalJobs > 0 ? (
                       <div className="hub-list">
-                        {stats.topLocations.map(([city, count]) => {
+                        {stats.hiringRegions.map(([region, count]) => {
                           const pct =
                             stats.totalJobs > 0
                               ? Math.round((count / stats.totalJobs) * 100)
                               : 0;
                           return (
-                            <div className="hub-row" key={city}>
+                            <div className="hub-row" key={region}>
                               <div className="hub-row-header">
-                                <span className="hub-name">{city}</span>
+                                <span className="hub-name">{region}</span>
                                 <span className="hub-count">{count} roles</span>
                               </div>
                               <div className="progress-track">
                                 <div
                                   className="progress-fill"
-                                  style={{ width: `${Math.max(8, pct)}%` }}
+                                  style={{ width: `${pct}%` }}
                                 />
                               </div>
                             </div>
@@ -1363,11 +1509,9 @@ function App() {
             <div>
               <div className="page-header">
                 <div>
-                  <h1 className="page-title">AI Resume Analysis</h1>
+                  <h1 className="page-title">Résumé Analyzer</h1>
                   <p className="page-description">
-                    Extract technical competencies from your PDF resume and
-                    surface all roles scoring 50% or higher across role context
-                    and tech stack.
+                    Upload your PDF to see the skills we find and the jobs that best fit your experience.
                   </p>
                 </div>
               </div>
@@ -1376,14 +1520,16 @@ function App() {
                 <div className="card">
                   <div className="card-header">
                     <div>
-                      <h2 className="card-title">Upload Resume PDF</h2>
+                      <h2 className="card-title">Upload your résumé</h2>
                       <p className="card-subtitle">
-                        Supports text-based PDF files up to 10 pages
+                        Choose a PDF with selectable text.
                       </p>
                     </div>
                   </div>
 
-                  <div
+                  <button
+                    type="button"
+                    disabled={uploading}
                     className={`dropzone ${isDragging ? "dragging" : ""}`}
                     onClick={() => fileInputRef.current?.click()}
                     onDragOver={(e) => {
@@ -1394,28 +1540,25 @@ function App() {
                     onDrop={(e) => {
                       e.preventDefault();
                       setIsDragging(false);
-                      handleFileSelection(e.dataTransfer.files?.[0]);
+                      if (!uploading) handleFileSelection(e.dataTransfer.files?.[0]);
                     }}
                   >
-                    <div className="dropzone-icon">
+                    <span className="dropzone-icon">
                       <Icon name="upload" size={18} />
-                    </div>
-                    <div className="dropzone-title">
-                      Click to choose a PDF or drag and drop
-                    </div>
-                    <div className="dropzone-hint">
-                      Your resume is parsed locally and analyzed via Groq +
-                      Sentence Transformers
-                    </div>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept=".pdf,application/pdf"
-                      style={{ display: "none" }}
-                      disabled={uploading}
-                      onChange={(e) => handleFileSelection(e.target.files?.[0])}
-                    />
-                  </div>
+                    </span>
+                    <span className="dropzone-title">
+                      Choose a PDF
+                    </span>
+                    <span className="dropzone-hint">Or drag and drop it here</span>
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".pdf,application/pdf"
+                    style={{ display: "none" }}
+                    disabled={uploading}
+                    onChange={(e) => handleFileSelection(e.target.files?.[0])}
+                  />
 
                   {resumeFile && (
                     <div className="selected-file-bar">
@@ -1496,7 +1639,7 @@ function App() {
                     >
                       {uploading
                         ? "Extracting Skills & Matching Roles..."
-                        : "Run AI Resume Analysis"}
+                        : "Find matching jobs"}
                     </button>
                   </div>
 
@@ -1608,16 +1751,25 @@ function App() {
 
               {analysisResult && (
                 <div style={{ marginTop: "28px" }}>
+                  {analysisResult.recommendedJobs.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm match-chat-entry"
+                      aria-controls="career-chat-panel"
+                      onClick={(event) => openChat(event.currentTarget, "matches")}
+                    >
+                      <Icon name="sparkles" size={16} />
+                      Ask about my matches
+                    </button>
+                  )}
                   <div className="page-header">
                     <div>
                       <h2 className="page-title" style={{ fontSize: "18px" }}>
-                        Qualified Opportunities (
+                        Recommended roles (
                         {recommendationTiers.allCount})
                       </h2>
                       <p className="page-description">
-                        Showing roles meeting the 50% match threshold (75% role
-                        context + 25% skill overlap). Percentages reflect
-                        profile alignment, not hiring probability.
+                        Ranking scores measure how closely each listing aligns with your resume.
                       </p>
                     </div>
 
@@ -1649,7 +1801,7 @@ function App() {
                           }`}
                           onClick={() => setTierFilter("strong")}
                         >
-                          Strong 65%+ ({recommendationTiers.strongCount})
+                          Strong ({recommendationTiers.strongCount})
                         </button>
                         <button
                           type="button"
@@ -1666,35 +1818,45 @@ function App() {
                     )}
                   </div>
 
-                  {recommendationTiers.visible.length > 0 ? (
-                    <div className="job-stack">
-                      {recommendationTiers.visible.map((job) => {
-                        const globalRank =
-                          analysisResult.recommendedJobs.findIndex(
-                            (item) => item.id === job.id
-                          ) + 1;
-                        return (
-                          <JobCard
-                            key={job.id ?? `${job.company_name}-${globalRank}`}
-                            job={job}
-                            rank={globalRank > 0 ? globalRank : null}
-                            onGenerateExplanation={handleGenerateExplanation}
-                            isGeneratingExplanation={explainingJobId === job.id}
-                          />
-                        );
-                      })}
-                    </div>
-                  ) : (
+                  {recommendationTiers.visible.length === 0 && (
                     <div className="empty-state">
                       <h2 className="empty-state-title">
-                        No matches in this score tier
+                        {tierFilter === "all" ? "No roles met the match cutoff" : "No roles in this score tier"}
                       </h2>
                       <p className="empty-state-desc">
-                        Switch back to All Matches or adjust your Target Role
-                        Preference above.
+                        Check another score tier or adjust your target role preference.
                       </p>
                     </div>
                   )}
+
+                  {[
+                    { label: "", roles: recommendationTiers.visible },
+                    { label: "Related roles", roles: tierFilter === "all" ? recommendationTiers.related : [] }
+                  ].map(({ label, roles }) => roles.length > 0 && (
+                    <Fragment key={label}>
+                      {label && (
+                        <div className="page-header" style={{ marginTop: "24px" }}>
+                          <div>
+                            <h3 className="page-title" style={{ fontSize: "16px" }}>{label}</h3>
+                            <p className="page-description">
+                              These listings scored below the match cutoff.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                      <div className="job-stack">
+                        {roles.map((job) => (
+                          <JobCard
+                            key={job.id}
+                            job={job}
+                            rank={label ? null : analysisResult.recommendedJobs.findIndex((item) => item.id === job.id) + 1}
+                            onGenerateExplanation={handleGenerateExplanation}
+                            isGeneratingExplanation={explainingJobId === job.id}
+                          />
+                        ))}
+                      </div>
+                    </Fragment>
+                  ))}
                 </div>
               )}
             </div>
@@ -1707,7 +1869,7 @@ function App() {
                   <h1 className="page-title">Job Explorer</h1>
                   <p className="page-description">
                     Search and filter all {stats.totalJobs} indexed Malaysian IT
-                    roles and their verified application links.
+                    roles and available application links.
                   </p>
                 </div>
               </div>
@@ -1805,7 +1967,7 @@ function App() {
                       setVisibleCount(12);
                     }}
                   />
-                  Verified application links only
+                  With application links only
                 </label>
               </div>
 
@@ -1870,6 +2032,68 @@ function App() {
             </div>
           )}
         </main>
+      </div>
+
+      <div className="career-chat-widget">
+        <button
+          ref={chatLauncherRef}
+          className="btn btn-primary career-chat-launcher"
+          type="button"
+          aria-expanded={chatOpen}
+          aria-controls="career-chat-panel"
+          onClick={(event) => chatOpen ? closeChat() : openChat(event.currentTarget)}
+        >
+          <Icon name="sparkles" size={17} />
+          Career Assistant
+        </button>
+
+        <section
+          id="career-chat-panel"
+          className="career-chat-panel"
+          aria-labelledby="career-chat-title"
+          hidden={!chatOpen}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") closeChat();
+          }}
+        >
+          <header className="career-chat-header">
+            <span className="chat-avatar chat-header-avatar" aria-hidden="true"><Icon name="sparkles" size={19} /></span>
+            <div className="career-chat-heading">
+              <h2 id="career-chat-title">Career Assistant</h2>
+              <p>{matchChatAnalysis ? "Job matches attached" : "General career questions"}</p>
+            </div>
+            <button
+              ref={chatCloseRef}
+              type="button"
+              className="btn btn-secondary btn-sm career-chat-close"
+              aria-label="Close Career Assistant"
+              onClick={closeChat}
+            >
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <path d="m6 6 12 12M18 6 6 18" />
+              </svg>
+            </button>
+          </header>
+
+          {hasJobMatches && (
+            <div className="career-chat-mode">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setChatMode(matchChatAnalysis ? "general" : "matches")}
+              >
+                {matchChatAnalysis ? "Start general chat" : "Ask about my matches"}
+              </button>
+            </div>
+          )}
+
+          <CareerChat
+            key={matchChatAnalysis?.id ?? "general"}
+            jobs={matchChatAnalysis?.recommendedJobs ?? []}
+            resumeFile={matchChatAnalysis?.resumeFile ?? null}
+            isOpen={chatOpen}
+          />
+        </section>
       </div>
     </div>
   );

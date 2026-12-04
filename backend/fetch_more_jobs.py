@@ -3,12 +3,15 @@ import re
 import sys
 import time
 from pathlib import Path
-from datetime import date
+from datetime import date, datetime, timezone
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import requests
 from dotenv import load_dotenv
-from sqlalchemy import select, func
+from sqlalchemy import func, literal, select
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.orm import Session
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -16,10 +19,10 @@ if hasattr(sys.stdout, "reconfigure"):
 
 try:
     from .database import engine
-    from .models import Job, Posting
+    from .models import HeadcountJobRecheck, HeadcountPostingJob, Job, Posting
 except ImportError:
     from database import engine
-    from models import Job, Posting
+    from models import HeadcountJobRecheck, HeadcountPostingJob, Job, Posting
 
 
 # ==========================================
@@ -41,6 +44,8 @@ TARGET_NEW_JOBS = 0
 PAGE_SIZE = 25
 MAX_PAGES_PER_SEARCH = 2
 MAX_RECORDS_SCANNED = 1250
+MAX_JOB_RECHECKS = 10
+RECHECK_TIMEOUT = 12
 
 MAX_RETRIES = 2
 REQUEST_TIMEOUT = 35
@@ -580,6 +585,7 @@ diagnostics = {
     "eligible": 0,
     "inserted": 0,
     "postings_saved": 0,
+    "headcount_ids_saved": 0,
     "existing_jobs_enriched": 0,
     "metadata_saved": 0,
     "failed_pages": 0,
@@ -1432,17 +1438,15 @@ def extract_all_postings(job_data):
     }
 
 
-def upsert_postings_for_job(db_session, job, extracted_postings):
-    """
-    Attach new Posting rows to `job` without creating duplicates
-    locally or globally across the postings table.
-    Returns the number of newly added postings.
-    """
-    existing_api_ids = {
-        p.api_posting_id
+def upsert_postings_for_job(db_session, job, extracted_postings, *, allow_new=True):
+    """Save new postings and refresh status for known postings."""
+    postings_by_id = {p.api_posting_id: p for p in job.postings if p.api_posting_id}
+    postings_by_url = {
+        (p.application_url or "", p.posting_url or ""): p
         for p in job.postings
-        if p.api_posting_id
+        if p.application_url or p.posting_url
     }
+    existing_api_ids = set(postings_by_id)
 
     candidate_api_ids = [
         item["api_posting_id"]
@@ -1460,13 +1464,7 @@ def upsert_postings_for_job(db_session, job, extracted_postings):
         )
         existing_api_ids.update(global_existing_ids)
 
-    existing_urls = {
-        (p.application_url or "", p.posting_url or "")
-        for p in job.postings
-        if p.application_url or p.posting_url
-    }
-
-    added_postings = 0
+    changed_postings = 0
 
     for item in extracted_postings:
         api_id = item["api_posting_id"]
@@ -1475,10 +1473,12 @@ def upsert_postings_for_job(db_session, job, extracted_postings):
             item["posting_url"] or ""
         )
 
-        if api_id and api_id in existing_api_ids:
+        existing = postings_by_id.get(api_id) if api_id else postings_by_url.get(url_pair)
+        if existing is not None:
+            changed_postings += update_posting_status(existing, item)
             continue
 
-        if not api_id and any(url_pair) and url_pair in existing_urls:
+        if not allow_new or (api_id and api_id in existing_api_ids):
             continue
 
         new_posting = Posting(
@@ -1501,12 +1501,146 @@ def upsert_postings_for_job(db_session, job, extracted_postings):
 
         if api_id:
             existing_api_ids.add(api_id)
+            postings_by_id[api_id] = new_posting
         if any(url_pair):
-            existing_urls.add(url_pair)
+            postings_by_url[url_pair] = new_posting
 
-        added_postings += 1
+        changed_postings += 1
 
-    return added_postings
+    return changed_postings
+
+
+def update_posting_status(posting, item):
+    status = item["posting_status"]
+    result = item["latest_check_result"]
+    checked_at = item["latest_checked_at"]
+    changes = {}
+
+    if status and status != posting.posting_status:
+        changes["posting_status"] = status
+
+    if result in ("available", "closed", "broken") and (
+        not posting.latest_checked_at
+        or (checked_at and checked_at >= posting.latest_checked_at)
+    ):
+        if result != posting.latest_check_result or checked_at != posting.latest_checked_at:
+            changes.update(latest_check_result=result, latest_checked_at=checked_at)
+
+    for field, value in changes.items():
+        setattr(posting, field, value)
+    return bool(changes)
+
+
+def save_headcount_job_ids(db_session, raw_job_id, postings):
+    """Associate stored postings with the provider's combined job ID."""
+    try:
+        provider_job_id = str(UUID(str(raw_job_id)))
+    except ValueError:
+        return 0
+
+    posting_ids = {item["api_posting_id"] for item in postings if item["api_posting_id"]}
+    if not posting_ids:
+        return 0
+
+    db_session.flush()
+    known_postings = select(Posting.api_posting_id, literal(provider_job_id)).where(
+        Posting.api_posting_id.in_(posting_ids)
+    )
+    statement = insert(HeadcountPostingJob.__table__).from_select(
+        ["api_posting_id", "provider_job_id"], known_postings
+    )
+    result = db_session.execute(statement.on_conflict_do_update(
+        index_elements=["api_posting_id"],
+        set_={"provider_job_id": statement.excluded.provider_job_id},
+        where=HeadcountPostingJob.provider_job_id != statement.excluded.provider_job_id,
+    ))
+    return result.rowcount
+
+
+def recheck_saved_jobs(api_session):
+    """Refresh a bounded set of known provider jobs using their detail endpoint."""
+    provider_id = HeadcountPostingJob.provider_job_id
+    with Session(engine) as session:
+        job_ids = session.scalars(
+            select(provider_id)
+            .join(Posting, Posting.api_posting_id == HeadcountPostingJob.api_posting_id)
+            .outerjoin(HeadcountJobRecheck, HeadcountJobRecheck.provider_job_id == provider_id)
+            .group_by(provider_id, HeadcountJobRecheck.last_attempted_at)
+            .order_by(
+                HeadcountJobRecheck.last_attempted_at,
+                func.min(func.coalesce(Posting.latest_checked_at, "")),
+                provider_id,
+            )
+            .limit(MAX_JOB_RECHECKS)
+        ).all()
+
+    attempted = updated = unconfirmed = 0
+    for job_id in job_ids:
+        attempted += 1
+        status_code = None
+        incoming = {}
+        try:
+            response = api_session.get(
+                f"{API_URL.rstrip('/')}/{job_id}",
+                params={"fields": "job_id,postings"},
+                timeout=RECHECK_TIMEOUT,
+                allow_redirects=False,
+            )
+            status_code = response.status_code
+            if status_code == 200:
+                payload = response.json()
+                detail = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(detail, dict) and get_value(detail.get("job_id")) == job_id:
+                    incoming = {
+                        item["api_posting_id"]: item
+                        for item in extract_all_postings(detail)["postings"]
+                        if item["api_posting_id"]
+                    }
+        except (requests.RequestException, ValueError) as error:
+            print(f"Saved job lookup failed: {type(error).__name__}")
+
+        with Session(engine) as session:
+            confirmed = False
+            if status_code == 410 or incoming:
+                postings = session.scalars(
+                    select(Posting)
+                    .join(HeadcountPostingJob, HeadcountPostingJob.api_posting_id == Posting.api_posting_id)
+                    .where(provider_id == job_id)
+                )
+                for posting in postings:
+                    if status_code == 410:
+                        confirmed = True
+                        if posting.posting_status != "no_longer_listed":
+                            posting.posting_status = "no_longer_listed"
+                            updated += 1
+                    elif item := incoming.get(posting.api_posting_id):
+                        if item["posting_status"] in ("listed", "no_longer_listed") or (
+                            item["latest_check_result"] in ("available", "closed", "broken")
+                        ):
+                            confirmed = True
+                            updated += update_posting_status(posting, item)
+
+            if not confirmed:
+                unconfirmed += 1
+
+            attempt = insert(HeadcountJobRecheck.__table__).values(
+                provider_job_id=job_id,
+                last_attempted_at=datetime.now(timezone.utc).isoformat(),
+            )
+            session.execute(attempt.on_conflict_do_update(
+                index_elements=["provider_job_id"],
+                set_={"last_attempted_at": attempt.excluded.last_attempted_at},
+            ))
+            session.commit()
+
+        if status_code in (401, 403, 429, 502, 503, 504):
+            print(f"Saved job rechecks stopped after HTTP {status_code}.")
+            break
+
+    print(
+        f"Saved job rechecks: {attempted} attempted, "
+        f"{updated} postings updated, {unconfirmed} unconfirmed."
+    )
 
 
 # ==========================================
@@ -1649,8 +1783,9 @@ def print_diagnostic_report(
     )
 
     print(f"Actually inserted jobs: {diagnostics['inserted']}")
-    print(f"New postings saved: {diagnostics['postings_saved']}")
-    print(f"Existing jobs enriched with new postings: {diagnostics['existing_jobs_enriched']}")
+    print(f"Posting inserts and updates: {diagnostics['postings_saved']}")
+    print(f"Headcount job ID mappings saved: {diagnostics['headcount_ids_saved']}")
+    print(f"Existing jobs with posting changes: {diagnostics['existing_jobs_enriched']}")
     print(f"New jobs with metadata: {diagnostics['metadata_saved']}")
 
     print("----------------------------------------")
@@ -1706,6 +1841,11 @@ def fetch_more_jobs():
         print("HEADCOUNTLABS_API_KEY not found.")
         return
 
+    if not DRY_RUN:
+        with engine.begin() as connection:
+            for model in (HeadcountPostingJob, HeadcountJobRecheck):
+                connection.execute(CreateTable(model.__table__, if_not_exists=True))
+
     existing_jobs = load_existing_jobs()
     seen_api_jobs = set()
 
@@ -1757,7 +1897,7 @@ def fetch_more_jobs():
                     params = {
                         "country": "MY",
                         "title": search_title,
-                        "currentness": "current",
+                        "currentness": "current,uncertain,not_current",
                         "limit": PAGE_SIZE
                     }
 
@@ -1829,10 +1969,12 @@ def fetch_more_jobs():
                             missing_field_counts["title"] += 1
                             missing_record_fields.append("title")
 
-                        if (
-                            not isinstance(description, str)
-                            or not description.strip()
-                        ):
+                        has_description = isinstance(description, str) and bool(description.strip())
+                        known_job = not missing_record_fields and (
+                            normalize(company), normalize(title)
+                        ) in existing_jobs
+
+                        if not has_description and not known_job:
                             missing_field_counts["description"] += 1
                             missing_record_fields.append("description")
 
@@ -1850,14 +1992,14 @@ def fetch_more_jobs():
 
                         company = company.strip()
                         title = title.strip()
-                        description = description.strip()
+                        description = description.strip() if has_description else ""
 
                         job_key = (
                             normalize(company),
                             normalize(title)
                         )
 
-                        if job_key in seen_api_jobs:
+                        if job_key in seen_api_jobs and job_key not in existing_jobs:
                             diagnostics["duplicate_api"] += 1
                             page_skipped += 1
 
@@ -1875,16 +2017,7 @@ def fetch_more_jobs():
                             description
                         )
 
-                        if relevance == "EXCLUDE":
-                            diagnostics["excluded"] += 1
-                            page_skipped += 1
-
-                            record_rejection(
-                                "excluded",
-                                title,
-                                company
-                            )
-                            continue
+                        is_current = get_value(job_data.get("currentness")) == "current"
 
                         if job_key in existing_jobs:
                             diagnostics["duplicate_database"] += 1
@@ -1896,7 +2029,7 @@ def fetch_more_jobs():
                                 company
                             )
 
-                            # Still attach any newly discovered postings to the existing Job
+                            # Refresh known postings and attach any newly discovered postings.
                             if not DRY_RUN:
                                 extracted = extract_all_postings(job_data)
                                 if extracted["postings"]:
@@ -1904,12 +2037,18 @@ def fetch_more_jobs():
                                     with Session(engine) as db_session:
                                         existing_job = db_session.get(Job, existing_job_id)
                                         if existing_job is not None:
-                                            newly_added = upsert_postings_for_job(
+                                            changed_postings = upsert_postings_for_job(
                                                 db_session,
                                                 existing_job,
-                                                extracted["postings"]
+                                                extracted["postings"],
+                                                allow_new=is_current and has_description and relevance != "EXCLUDE",
                                             )
-                                            if newly_added > 0:
+                                            changed_ids = save_headcount_job_ids(
+                                                db_session,
+                                                get_value(job_data.get("job_id")),
+                                                extracted["postings"],
+                                            )
+                                            if changed_postings > 0:
                                                 if not existing_job.location and extracted["primary_location"]:
                                                     existing_job.location = extracted["primary_location"]
                                                 if not existing_job.application_url and extracted["primary_url"]:
@@ -1917,10 +2056,27 @@ def fetch_more_jobs():
                                                 if not existing_job.date_verified and extracted["primary_date"]:
                                                     existing_job.date_verified = extracted["primary_date"]
 
+                                            if changed_postings or changed_ids:
                                                 db_session.commit()
-                                                diagnostics["postings_saved"] += newly_added
+                                                diagnostics["headcount_ids_saved"] += changed_ids
+                                            if changed_postings:
+                                                diagnostics["postings_saved"] += changed_postings
                                                 diagnostics["existing_jobs_enriched"] += 1
 
+                            continue
+
+                        if relevance == "EXCLUDE":
+                            diagnostics["excluded"] += 1
+                            page_skipped += 1
+
+                            record_rejection(
+                                "excluded",
+                                title,
+                                company
+                            )
+                            continue
+
+                        if not is_current:
                             continue
 
                         category = classify_job_category(
@@ -1987,17 +2143,23 @@ def fetch_more_jobs():
                             db_session.add(new_job)
                             db_session.flush()
 
-                            added_postings = upsert_postings_for_job(
+                            changed_postings = upsert_postings_for_job(
                                 db_session,
                                 new_job,
                                 extracted["postings"]
                             )
 
+                            changed_ids = save_headcount_job_ids(
+                                db_session,
+                                get_value(job_data.get("job_id")),
+                                extracted["postings"],
+                            )
                             db_session.commit()
+                            diagnostics["headcount_ids_saved"] += changed_ids
                             existing_jobs[job_key] = new_job.id
 
                         diagnostics["inserted"] += 1
-                        diagnostics["postings_saved"] += added_postings
+                        diagnostics["postings_saved"] += changed_postings
                         page_added += 1
 
                         if (
@@ -2030,6 +2192,9 @@ def fetch_more_jobs():
 
                 if total_received >= MAX_RECORDS_SCANNED:
                     break
+
+            if not DRY_RUN:
+                recheck_saved_jobs(api_session)
 
         except RuntimeError as error:
             print(f"API stopped: {error}")
