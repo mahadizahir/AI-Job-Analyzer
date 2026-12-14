@@ -10,8 +10,10 @@ from pypdf import PdfReader
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from backend.automation_api import router
+from backend.availability import verification, application_options, is_recommendable
 from backend.database import engine
-from backend.deepseek_service import extract_skills
+from backend.groq_service import extract_skills
 from backend.explanation_service import answer_match_question, generate_match_explanation
 from backend.models import Base, Job
 from backend.recommender import (
@@ -19,7 +21,6 @@ from backend.recommender import (
     RESUME_WORK_TERMS,
     analyze_skill_gap,
     extract_job_skills,
-    is_visible_job,
     recommend_jobs,
     serialize_postings,
 )
@@ -30,9 +31,12 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="AI Job Analyzer & Recommendation API")
 
+app.include_router(router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ],
@@ -117,24 +121,17 @@ def get_jobs():
 
         results = []
         for job in jobs:
-            if not is_visible_job(job):
+            if not is_recommendable(job):
                 continue
 
-            serialized_postings = serialize_postings(job.postings)
+            fallback_url, options = application_options(job)
+            serialized_postings = serialize_postings(options)
             primary_posting = (
                 serialized_postings[0] if serialized_postings else None
             )
 
             fallback_location = (
                 primary_posting["location"] if primary_posting else None
-            )
-            fallback_url = (
-                (
-                    primary_posting["application_url"]
-                    or primary_posting["posting_url"]
-                )
-                if primary_posting
-                else None
             )
             fallback_date = (
                 primary_posting["latest_checked_at"][:10]
@@ -149,10 +146,11 @@ def get_jobs():
                 "id": job.id,
                 "company_name": job.company_name,
                 "job_title": job.job_title,
+                **verification(job),
                 "description": job.description,
                 "work_description": job.work_description,
                 "location": job.location or fallback_location,
-                "application_url": fallback_url if job.postings else job.application_url,
+                "application_url": fallback_url,
                 "date_verified": job.date_verified or fallback_date,
                 "postings": serialized_postings,
             })
@@ -161,7 +159,7 @@ def get_jobs():
 
 
 @app.post("/upload-resume")
-async def upload_resume(
+def upload_resume(
     file: UploadFile = File(...),
     job_type: str = Form("all"),
 ):
@@ -177,7 +175,7 @@ async def upload_resume(
             detail="Invalid job_type filter. Expected 'all', 'internship', or 'entry'.",
         )
 
-    file_bytes = await file.read()
+    file_bytes = file.file.read()
 
     if not file_bytes:
         raise HTTPException(
@@ -202,7 +200,10 @@ async def upload_resume(
             detail="No readable text found in the uploaded PDF.",
         )
 
-    detected_skills = extract_skills(resume_text)
+    try:
+        detected_skills = extract_skills(resume_text)
+    except (OpenAIError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Groq could not extract skills. Check the API key and usage limits.") from exc
 
     recommended_jobs = recommend_jobs(
         resume_text=resume_text,
@@ -321,7 +322,7 @@ def match_chat(
 
             application_checks = [
                 posting["latest_checked_at"]
-                for posting in serialize_postings(job.postings)
+                for posting in serialize_postings(application_options(job)[1])
                 if posting["latest_check_result"] == "available"
                 and posting["latest_checked_at"]
                 and (posting["application_url"] or posting["posting_url"])
@@ -335,7 +336,7 @@ def match_chat(
                 "company": job.company_name,
                 "location": job.location,
                 "description": description,
-                "listed_in_app": is_visible_job(job),
+                "listed_in_app": is_recommendable(job),
                 "last_successful_link_check": max(application_checks, default=None),
             })
 

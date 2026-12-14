@@ -1,0 +1,96 @@
+{
+  "name": "CareerLens manual ingestion",
+  "nodes": [
+    {
+      "name": "Manual",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "name": "Ingest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        260,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CAREERLENS_URL + '/automation/ingest' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Automation-Key",
+              "value": "={{ $env.AUTOMATION_API_KEY }}"
+            },
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ 'manual-' + $execution.id }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 7200000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true,
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "onError": "stopWorkflow"
+    },
+    {
+      "name": "Check result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const {statusCode, body} = $input.first().json;\nif (statusCode === 409) return [{json:{status:'Already running'}}];\nif (statusCode !== 200) throw new Error('CareerLens request failed ' + (statusCode || 'transport error'));\nif (body.status !== 'SUCCESS') throw new Error('Execution ' + body.id + ' ' + body.status);\nreturn [{json:body}];"
+      }
+    }
+  ],
+  "connections": {
+    "Ingest": {
+      "main": [
+        [
+          {
+            "node": "Check result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual": {
+      "main": [
+        [
+          {
+            "node": "Ingest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

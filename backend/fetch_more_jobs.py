@@ -1,38 +1,43 @@
-import os
+import json
 import re
 import sys
 import time
-from pathlib import Path
-from datetime import date, datetime, timezone
-from urllib.parse import urlsplit
+from datetime import date, datetime, timedelta, timezone
+
 from uuid import UUID
 
 import requests
-from dotenv import load_dotenv
-from sqlalchemy import func, literal, select
-from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.schema import CreateTable
+from sqlalchemy import case, func, literal, select
 from sqlalchemy.orm import Session
 
-if hasattr(sys.stdout, "reconfigure"):
+if __name__ == "__main__" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 try:
-    from .database import engine
-    from .models import HeadcountJobRecheck, HeadcountPostingJob, Job, Posting
+    from .availability import is_valid_url, is_usable_posting
+    from .settings import headcount_key, RECHECK_LIMIT, STALE_DAYS
+    from .database import engine, upsert
+    from .models import JobFetchProgress, HeadcountJobRecheck, HeadcountPostingJob, Job, Posting, PostingVerification
 except ImportError:
-    from database import engine
-    from models import HeadcountJobRecheck, HeadcountPostingJob, Job, Posting
+    from availability import is_valid_url, is_usable_posting
+    from settings import headcount_key, RECHECK_LIMIT, STALE_DAYS
+    from database import engine, upsert
+    from models import JobFetchProgress, HeadcountJobRecheck, HeadcountPostingJob, Job, Posting, PostingVerification
+
+
+def report(message=""):
+    """Keep diagnostic output from interrupting ingestion on Windows pipes."""
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(str(message).encode(encoding, errors="backslashreplace").decode(encoding))
 
 
 # ==========================================
 # CONFIGURATION
 # ==========================================
 
-BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
-
-API_KEY = os.getenv("HEADCOUNTLABS_API_KEY")
 API_URL = "https://api.headcountlabs.com/v1/jobs/"
 
 DRY_RUN = False
@@ -43,8 +48,8 @@ TARGET_NEW_JOBS = 0
 
 PAGE_SIZE = 25
 MAX_PAGES_PER_SEARCH = 2
-MAX_RECORDS_SCANNED = 1250
-MAX_JOB_RECHECKS = 10
+MAX_RECORDS_SCANNED = 2500
+MAX_JOB_RECHECKS = RECHECK_LIMIT
 RECHECK_TIMEOUT = 12
 
 MAX_RETRIES = 2
@@ -75,7 +80,32 @@ SEARCH_TITLES = [
     "IoT",
     "mobile developer",
     "internship",
-    "graduate"
+    "graduate",
+    "frontend developer",
+    "backend developer",
+    "full stack developer",
+    "web developer",
+    "Android developer",
+    "iOS developer",
+    "Flutter developer",
+    "AI engineer",
+    "data scientist",
+    "data engineer",
+    "business intelligence",
+    "analytics engineer",
+    "computer vision",
+    "SOC analyst",
+    "information security",
+    "security engineer",
+    "site reliability engineer",
+    "platform engineer",
+    "infrastructure engineer",
+    "help desk",
+    "IT technician",
+    "software tester",
+    "systems analyst",
+    "firmware engineer",
+    "application support",
 ]
 
 
@@ -576,39 +606,6 @@ SOFTWARE_QA_EVIDENCE = [
 # DIAGNOSTIC COUNTERS
 # ==========================================
 
-diagnostics = {
-    "missing_fields": 0,
-    "excluded": 0,
-    "review": 0,
-    "duplicate_database": 0,
-    "duplicate_api": 0,
-    "eligible": 0,
-    "inserted": 0,
-    "postings_saved": 0,
-    "headcount_ids_saved": 0,
-    "existing_jobs_enriched": 0,
-    "metadata_saved": 0,
-    "failed_pages": 0,
-    "failed_searches": 0
-}
-
-missing_field_counts = {
-    "company": 0,
-    "title": 0,
-    "description": 0
-}
-
-rejected_titles = {
-    "missing_fields": [],
-    "excluded": [],
-    "review": [],
-    "duplicate_database": [],
-    "duplicate_api": []
-}
-
-category_counts = {}
-experience_counts = {}
-
 MAX_SAMPLE_TITLES = 30
 
 
@@ -616,7 +613,7 @@ MAX_SAMPLE_TITLES = 30
 # HELPER FUNCTIONS
 # ==========================================
 
-def record_rejection(reason, title, company, missing_fields=None):
+def record_rejection(rejected_titles, reason, title, company, missing_fields=None):
     if len(rejected_titles[reason]) >= MAX_SAMPLE_TITLES:
         return
 
@@ -668,24 +665,6 @@ def matches_any(text, patterns):
             return True
 
     return False
-
-
-def is_valid_url(value):
-    if not isinstance(value, str) or not value.strip():
-        return False
-
-    try:
-        parsed = urlsplit(value)
-
-        return (
-            parsed.scheme in ["http", "https"]
-            and bool(parsed.hostname)
-            and not parsed.username
-            and not parsed.password
-        )
-
-    except ValueError:
-        return False
 
 
 def is_valid_date(value):
@@ -1515,6 +1494,10 @@ def update_posting_status(posting, item):
     result = item["latest_check_result"]
     checked_at = item["latest_checked_at"]
     changes = {}
+    for field in ("application_url", "posting_url"):
+        url = item.get(field)
+        if is_valid_url(url) and len(url) <= 1000 and not is_valid_url(getattr(posting, field)):
+            changes[field] = url
 
     if status and status != posting.posting_status:
         changes["posting_status"] = status
@@ -1546,35 +1529,45 @@ def save_headcount_job_ids(db_session, raw_job_id, postings):
     known_postings = select(Posting.api_posting_id, literal(provider_job_id)).where(
         Posting.api_posting_id.in_(posting_ids)
     )
-    statement = insert(HeadcountPostingJob.__table__).from_select(
+    statement = upsert(db_session, HeadcountPostingJob.__table__).from_select(
         ["api_posting_id", "provider_job_id"], known_postings
     )
     result = db_session.execute(statement.on_conflict_do_update(
         index_elements=["api_posting_id"],
         set_={"provider_job_id": statement.excluded.provider_job_id},
         where=HeadcountPostingJob.provider_job_id != statement.excluded.provider_job_id,
-    ))
-    return result.rowcount
+    ).returning(HeadcountPostingJob.api_posting_id))
+    return len(result.all())
 
 
-def recheck_saved_jobs(api_session):
+def recheck_saved_jobs(api_session, diagnostics, updated_ids):
     """Refresh a bounded set of known provider jobs using their detail endpoint."""
     provider_id = HeadcountPostingJob.provider_job_id
+    now = datetime.now(timezone.utc)
+    last_attempt = HeadcountJobRecheck.last_attempted_at
+    evidence = func.max(func.coalesce(PostingVerification.confirmed_at, case(
+        (Posting.latest_check_result == "available", Posting.latest_checked_at),
+        else_="",
+    ), ""))
+    # Rotate unattempted providers first and skip fresh confirmations.
+    retry_after = (now - timedelta(days=STALE_DAYS)).isoformat()
     with Session(engine) as session:
         job_ids = session.scalars(
             select(provider_id)
             .join(Posting, Posting.api_posting_id == HeadcountPostingJob.api_posting_id)
+            .outerjoin(PostingVerification, PostingVerification.posting_id == Posting.id)
             .outerjoin(HeadcountJobRecheck, HeadcountJobRecheck.provider_job_id == provider_id)
             .group_by(provider_id, HeadcountJobRecheck.last_attempted_at)
+            .having(evidence < retry_after)
             .order_by(
-                HeadcountJobRecheck.last_attempted_at,
-                func.min(func.coalesce(Posting.latest_checked_at, "")),
+                last_attempt.asc().nulls_first(),
+                evidence,
                 provider_id,
             )
             .limit(MAX_JOB_RECHECKS)
         ).all()
 
-    attempted = updated = unconfirmed = 0
+    attempted = updated = unconfirmed = retired = 0
     for job_id in job_ids:
         attempted += 1
         status_code = None
@@ -1597,7 +1590,7 @@ def recheck_saved_jobs(api_session):
                         if item["api_posting_id"]
                     }
         except (requests.RequestException, ValueError) as error:
-            print(f"Saved job lookup failed: {type(error).__name__}")
+            report(f"Saved job lookup failed: {type(error).__name__}")
 
         with Session(engine) as session:
             confirmed = False
@@ -1611,19 +1604,33 @@ def recheck_saved_jobs(api_session):
                     if status_code == 410:
                         confirmed = True
                         if posting.posting_status != "no_longer_listed":
+                            retired += 1
                             posting.posting_status = "no_longer_listed"
+                            updated_ids.add(posting.job_id)
                             updated += 1
                     elif item := incoming.get(posting.api_posting_id):
-                        if item["posting_status"] in ("listed", "no_longer_listed") or (
+                        if item["posting_status"] in ("listed", "no_longer_listed", "closed", "expired", "delisted") or (
                             item["latest_check_result"] in ("available", "closed", "broken")
                         ):
                             confirmed = True
-                            updated += update_posting_status(posting, item)
+                            previous_status = posting.posting_status
+                            if update_posting_status(posting, item):
+                                updated_ids.add(posting.job_id)
+                                updated += 1
+                            if item["posting_status"] == "listed" and is_usable_posting(posting):
+                                stamp = datetime.now(timezone.utc).isoformat()
+                                if posting.verification is None:
+                                    posting.verification = PostingVerification(confirmed_at=stamp)
+                                else:
+                                    posting.verification.confirmed_at = stamp
+                            elif previous_status != posting.posting_status and not is_usable_posting(posting):
+                                retired += 1
 
             if not confirmed:
                 unconfirmed += 1
+                diagnostics["failed_rechecks"] += 1
 
-            attempt = insert(HeadcountJobRecheck.__table__).values(
+            attempt = upsert(session, HeadcountJobRecheck.__table__).values(
                 provider_job_id=job_id,
                 last_attempted_at=datetime.now(timezone.utc).isoformat(),
             )
@@ -1634,10 +1641,19 @@ def recheck_saved_jobs(api_session):
             session.commit()
 
         if status_code in (401, 403, 429, 502, 503, 504):
-            print(f"Saved job rechecks stopped after HTTP {status_code}.")
+            diagnostics["recheck_stop_http"] = status_code
+            report(f"Saved job rechecks stopped after HTTP {status_code}.")
             break
 
-    print(
+    diagnostics["availability"] = {
+        "limit": MAX_JOB_RECHECKS,
+        "attempted": attempted,
+        "confirmed": attempted - unconfirmed,
+        "unconfirmed": unconfirmed,
+        "changed_postings": updated,
+        "retired_postings": retired,
+    }
+    report(
         f"Saved job rechecks: {attempted} attempted, "
         f"{updated} postings updated, {unconfirmed} unconfirmed."
     )
@@ -1646,6 +1662,21 @@ def recheck_saved_jobs(api_session):
 # ==========================================
 # API REQUEST FUNCTION
 # ==========================================
+
+class CursorRejected(Exception):
+    """The provider no longer accepts this continuation."""
+
+
+def save_progress(keyword, filters, snapshot, cursor, page):
+    if DRY_RUN:
+        return
+    with Session(engine) as db:
+        db.merge(JobFetchProgress(
+            keyword=keyword, filters=filters, snapshot=snapshot, next_cursor=cursor,
+            last_page=page, updated_at=datetime.now(timezone.utc).isoformat(),
+        ))
+        db.commit()
+
 
 def request_jobs(api_session, params):
     for attempt in range(MAX_RETRIES + 1):
@@ -1656,18 +1687,24 @@ def request_jobs(api_session, params):
                 timeout=REQUEST_TIMEOUT
             )
 
-            if response.status_code == 401:
+            if response.status_code in (401, 403):
                 raise RuntimeError(
                     "API key is invalid or unauthorized."
                 )
 
             if response.status_code == 429:
+                delay = response.headers.get("Retry-After", str(2 ** (attempt + 1)))
+                if attempt < MAX_RETRIES and delay.isdecimal() and int(delay) <= 60:
+                    time.sleep(int(delay))
+                    continue
                 raise RuntimeError(
                     "API rate limit reached."
                 )
 
             if response.status_code == 400:
-                print(
+                if params.get("cursor"):
+                    raise CursorRejected
+                report(
                     "Bad request or invalid cursor. "
                     "This page will be marked as failed."
                 )
@@ -1677,7 +1714,7 @@ def request_jobs(api_session, params):
                 if attempt < MAX_RETRIES:
                     delay = 2 ** (attempt + 1)
 
-                    print(
+                    report(
                         f"API error {response.status_code}. "
                         f"Retrying after {delay} seconds..."
                     )
@@ -1685,7 +1722,7 @@ def request_jobs(api_session, params):
                     time.sleep(delay)
                     continue
 
-                print(
+                report(
                     f"API error {response.status_code}. "
                     "Skipping this page."
                 )
@@ -1701,26 +1738,26 @@ def request_jobs(api_session, params):
             if attempt < MAX_RETRIES:
                 delay = 2 ** (attempt + 1)
 
-                print(
+                report(
                     f"Connection issue: {type(error).__name__}"
                 )
 
-                print(
+                report(
                     f"Retrying after {delay} seconds..."
                 )
 
                 time.sleep(delay)
                 continue
 
-            print("Request failed after all retries.")
+            report("Request failed after all retries.")
             return None
 
         except requests.RequestException as error:
-            print(f"API request failed: {error}")
+            report(f"API request failed: {type(error).__name__}")
             return None
 
         except ValueError:
-            print("API returned invalid JSON.")
+            report("API returned invalid JSON.")
             return None
 
     return None
@@ -1730,134 +1767,168 @@ def request_jobs(api_session, params):
 # DIAGNOSTIC REPORT
 # ==========================================
 
-def print_diagnostic_report(
+def print_diagnostic_report(diagnostics, missing_field_counts, rejected_titles, category_counts, experience_counts,
     total_received,
     total_jobs,
     total_postings,
     attempted_searches,
     successful_searches
 ):
-    print("\n========================================")
-    print("EXPANDED IT JOB COLLECTION REPORT")
-    print("========================================")
+    report("\n========================================")
+    report("EXPANDED IT JOB COLLECTION REPORT")
+    report("========================================")
 
-    print(f"Dry-run mode: {DRY_RUN}")
-    print(f"Search terms configured: {len(SEARCH_TITLES)}")
-    print(f"Search terms attempted: {attempted_searches}")
-    print(f"Search terms with successful pages: {successful_searches}")
+    report(f"Dry-run mode: {DRY_RUN}")
+    report(f"Search terms configured: {len(SEARCH_TITLES)}")
+    report(f"Search terms attempted: {attempted_searches}")
+    report(f"Search terms with successful pages: {successful_searches}")
 
-    print(
+    report(
         f"Search terms without successful pages: "
         f"{diagnostics['failed_searches']}"
     )
 
-    print(f"API records received: {total_received}")
+    report(f"API records received: {total_received}")
 
-    print(
+    report(
         f"Failed page requests: "
         f"{diagnostics['failed_pages']}"
     )
 
-    print("----------------------------------------")
+    report("----------------------------------------")
 
-    print(
+    report(
         f"Missing required fields: "
         f"{diagnostics['missing_fields']}"
     )
 
-    print("Missing-field breakdown:")
+    report("Missing-field breakdown:")
 
     for field, count in missing_field_counts.items():
-        print(f"  {field}: {count}")
+        report(f"  {field}: {count}")
 
-    print(f"Excluded jobs: {diagnostics['excluded']}")
-    print(f"Jobs requiring review: {diagnostics['review']}")
-    print(f"Already in SQLite: {diagnostics['duplicate_database']}")
-    print(f"Repeated API results: {diagnostics['duplicate_api']}")
+    report(f"Excluded jobs: {diagnostics['excluded']}")
+    report(f"Jobs requiring review: {diagnostics['review']}")
+    report(f"Already in SQLite: {diagnostics['duplicate_database']}")
+    report(f"Repeated API results: {diagnostics['duplicate_api']}")
 
-    print("----------------------------------------")
+    report("----------------------------------------")
 
-    print(
+    report(
         f"Eligible new IT jobs (KEEP): "
         f"{diagnostics['eligible']}"
     )
 
-    print(f"Actually inserted jobs: {diagnostics['inserted']}")
-    print(f"Posting inserts and updates: {diagnostics['postings_saved']}")
-    print(f"Headcount job ID mappings saved: {diagnostics['headcount_ids_saved']}")
-    print(f"Existing jobs with posting changes: {diagnostics['existing_jobs_enriched']}")
-    print(f"New jobs with metadata: {diagnostics['metadata_saved']}")
+    report(f"Actually inserted jobs: {diagnostics['inserted']}")
+    report(f"Posting inserts and updates: {diagnostics['postings_saved']}")
+    report(f"Headcount job ID mappings saved: {diagnostics['headcount_ids_saved']}")
+    report(f"Existing jobs with posting changes: {diagnostics['existing_jobs_enriched']}")
+    report(f"New jobs with metadata: {diagnostics['metadata_saved']}")
 
-    print("----------------------------------------")
-    print(f"Total SQLite jobs: {total_jobs}")
-    print(f"Total SQLite postings: {total_postings}")
+    report("----------------------------------------")
+    report(f"Total SQLite jobs: {total_jobs}")
+    report(f"Total SQLite postings: {total_postings}")
 
-    print("\nJOB CATEGORY BREAKDOWN")
+    report("\nJOB CATEGORY BREAKDOWN")
 
     for category, count in sorted(category_counts.items()):
-        print(f"{category}: {count}")
+        report(f"{category}: {count}")
 
-    print("\nEXPERIENCE LEVEL BREAKDOWN")
+    report("\nEXPERIENCE LEVEL BREAKDOWN")
 
     for level, count in sorted(experience_counts.items()):
-        print(f"{level}: {count}")
+        report(f"{level}: {count}")
 
-    print("\nSAMPLE EXCLUDED TITLES")
+    report("\nSAMPLE EXCLUDED TITLES")
 
     for record in rejected_titles["excluded"]:
-        print(
+        report(
             f"- {record['title']} "
             f"| {record['company']}"
         )
 
-    print("\nSAMPLE TITLES REQUIRING REVIEW")
+    report("\nSAMPLE TITLES REQUIRING REVIEW")
 
     for record in rejected_titles["review"]:
-        print(
+        report(
             f"- {record['title']} "
             f"| {record['company']}"
         )
 
-    print("\nSAMPLE MISSING-FIELD RECORDS")
+    report("\nSAMPLE MISSING-FIELD RECORDS")
 
     for record in rejected_titles["missing_fields"]:
         missing_fields = record.get("missing_fields", [])
 
-        print(
+        report(
             f"- {record['title']} "
             f"| {record['company']} "
             f"| Missing: {', '.join(missing_fields)}"
         )
 
-    print("\n========================================")
+    report("\n========================================")
 
 
 # ==========================================
 # MAIN COLLECTION FUNCTION
 # ==========================================
 
-def fetch_more_jobs():
-    if not API_KEY:
-        print("HEADCOUNTLABS_API_KEY not found.")
-        return
+def collect(diagnostics, inserted_ids):
+    diagnostics.update({
+        "missing_fields": 0,
+        "excluded": 0,
+        "review": 0,
+        "duplicate_database": 0,
+        "duplicate_api": 0,
+        "eligible": 0,
+        "inserted": 0,
+        "postings_saved": 0,
+        "headcount_ids_saved": 0,
+        "existing_jobs_enriched": 0,
+        "metadata_saved": 0,
+        "failed_pages": 0,
+        "resumed_pages": 0,
+        "cursor_resets": 0,
+        "completed_searches": 0,
+        "failed_searches": 0
+    })
 
-    if not DRY_RUN:
-        with engine.begin() as connection:
-            for model in (HeadcountPostingJob, HeadcountJobRecheck):
-                connection.execute(CreateTable(model.__table__, if_not_exists=True))
+    missing_field_counts = {
+        "company": 0,
+        "title": 0,
+        "description": 0
+    }
 
+    rejected_titles = {
+        "missing_fields": [],
+        "excluded": [],
+        "review": [],
+        "duplicate_database": [],
+        "duplicate_api": []
+    }
+
+    category_counts = {}
+    experience_counts = {}
+
+    diagnostics.update(received=0, pages=0, failed_rechecks=0, rejections=rejected_titles)
+
+    api_key = headcount_key()
+    if not api_key:
+        raise RuntimeError("HEADCOUNTLABS_API_KEY not found.")
+
+    updated_ids = set()
     existing_jobs = load_existing_jobs()
     seen_api_jobs = set()
 
-    print(
+    report(
         f"Existing unique database jobs: "
         f"{len(existing_jobs)}"
     )
 
-    print(f"Dry-run mode: {DRY_RUN}")
+    report(f"Dry-run mode: {DRY_RUN}")
 
     headers = {
-        "Authorization": f"Bearer {API_KEY}"
+        "Authorization": f"Bearer {api_key}"
     }
 
     total_received = 0
@@ -1874,14 +1945,18 @@ def fetch_more_jobs():
                         break
 
                 if total_received >= MAX_RECORDS_SCANNED:
-                    print("Maximum record scan limit reached.")
+                    report("Maximum record scan limit reached.")
                     break
 
                 attempted_searches += 1
 
-                print(f"\nSearching: {search_title}")
+                report(f"\nSearching: {search_title}")
 
-                cursor = None
+                with Session(engine) as db:
+                    saved = db.get(JobFetchProgress, search_title)
+                cursor = snapshot = None
+                depth = 0
+                seen_cursors = set()
                 search_had_success = False
 
                 for page_number in range(1, MAX_PAGES_PER_SEARCH + 1):
@@ -1891,7 +1966,7 @@ def fetch_more_jobs():
                             break
 
                     if total_received >= MAX_RECORDS_SCANNED:
-                        print("Maximum record scan limit reached.")
+                        report("Maximum record scan limit reached.")
                         break
 
                     params = {
@@ -1901,140 +1976,155 @@ def fetch_more_jobs():
                         "limit": PAGE_SIZE
                     }
 
+                    filters = json.dumps(params, sort_keys=True)
                     if cursor:
                         params["cursor"] = cursor
+                        seen_cursors.add(cursor)
 
-                    print(f"Requesting page {page_number}")
-
-                    data = request_jobs(
-                        api_session,
-                        params
-                    )
-
-                    if data is None:
+                    report(f"Requesting page {depth + 1}")
+                    try:
+                        data = request_jobs(api_session, params)
+                    except CursorRejected:
+                        # Page one already ran. Save its continuation for the next
+                        # run instead of spending another request on this keyword.
+                        save_progress(search_title, filters, snapshot, first_cursor, 1)
+                        diagnostics["cursor_resets"] += 1
                         diagnostics["failed_pages"] += 1
                         break
 
+                    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                        diagnostics["failed_pages"] += 1
+                        break
+
+                    next_cursor = data.get("next_cursor") or None
+                    if next_cursor and (not isinstance(next_cursor, str) or len(next_cursor) > 2048):
+                        diagnostics["failed_pages"] += 1
+                        break
+                    if page_number == 1:
+                        first_cursor = next_cursor
+                        snapshot = data.get("snapshot_watermark")
+                        if snapshot is not None:
+                            snapshot = str(snapshot)
+                    elif depth > 1:
+                        diagnostics["resumed_pages"] += 1
                     search_had_success = True
 
-                    records = data.get("data", [])
-
-                    if not isinstance(records, list):
-                        print("Unexpected API response format.")
-                        break
+                    records = data["data"]
 
                     total_received += len(records)
+                    diagnostics["received"] = total_received
+                    diagnostics["pages"] += 1
 
-                    print(f"Records received: {len(records)}")
+                    report(f"Records received: {len(records)}")
 
-                    if not records:
-                        break
 
                     page_added = 0
                     page_skipped = 0
                     page_review = 0
 
-                    for job_data in records:
-                        if not isinstance(job_data, dict):
-                            diagnostics["missing_fields"] += 1
-                            page_skipped += 1
+                    # Commit each provider page together, before advancing its cursor.
+                    page_ids = []
+                    with Session(engine) as db_session, db_session.begin():
+                        for job_data in records:
+                            if not isinstance(job_data, dict):
+                                diagnostics["missing_fields"] += 1
+                                page_skipped += 1
 
-                            record_rejection(
-                                "missing_fields",
-                                "",
-                                "",
-                                ["invalid API record"]
+                                record_rejection(rejected_titles,
+                                    "missing_fields",
+                                    "",
+                                    "",
+                                    ["invalid API record"]
+                                )
+                                continue
+
+                            company = get_value(
+                                job_data.get("employer_name")
                             )
-                            continue
 
-                        company = get_value(
-                            job_data.get("employer_name")
-                        )
+                            title = get_value(
+                                job_data.get("title")
+                            )
 
-                        title = get_value(
-                            job_data.get("title")
-                        )
+                            description = get_value(
+                                job_data.get("description")
+                            )
 
-                        description = get_value(
-                            job_data.get("description")
-                        )
+                            missing_record_fields = []
 
-                        missing_record_fields = []
+                            if not isinstance(company, str) or not company.strip():
+                                missing_field_counts["company"] += 1
+                                missing_record_fields.append("company")
 
-                        if not isinstance(company, str) or not company.strip():
-                            missing_field_counts["company"] += 1
-                            missing_record_fields.append("company")
+                            if not isinstance(title, str) or not title.strip():
+                                missing_field_counts["title"] += 1
+                                missing_record_fields.append("title")
 
-                        if not isinstance(title, str) or not title.strip():
-                            missing_field_counts["title"] += 1
-                            missing_record_fields.append("title")
+                            has_description = isinstance(description, str) and bool(description.strip())
+                            known_job = not missing_record_fields and (
+                                normalize(company), normalize(title)
+                            ) in existing_jobs
 
-                        has_description = isinstance(description, str) and bool(description.strip())
-                        known_job = not missing_record_fields and (
-                            normalize(company), normalize(title)
-                        ) in existing_jobs
+                            if not has_description and not known_job:
+                                missing_field_counts["description"] += 1
+                                missing_record_fields.append("description")
 
-                        if not has_description and not known_job:
-                            missing_field_counts["description"] += 1
-                            missing_record_fields.append("description")
+                            if missing_record_fields:
+                                diagnostics["missing_fields"] += 1
+                                page_skipped += 1
 
-                        if missing_record_fields:
-                            diagnostics["missing_fields"] += 1
-                            page_skipped += 1
+                                record_rejection(rejected_titles,
+                                    "missing_fields",
+                                    title,
+                                    company,
+                                    missing_record_fields
+                                )
+                                continue
 
-                            record_rejection(
-                                "missing_fields",
+                            company = company.strip()
+                            title = title.strip()
+                            description = description.strip() if has_description else ""
+
+                            job_key = (
+                                normalize(company),
+                                normalize(title)
+                            )
+
+                            if job_key in seen_api_jobs and job_key not in existing_jobs:
+                                diagnostics["duplicate_api"] += 1
+                                page_skipped += 1
+
+                                record_rejection(rejected_titles,
+                                    "duplicate_api",
+                                    title,
+                                    company
+                                )
+                                continue
+
+                            seen_api_jobs.add(job_key)
+
+                            relevance, reason = classify_relevance(
                                 title,
-                                company,
-                                missing_record_fields
-                            )
-                            continue
-
-                        company = company.strip()
-                        title = title.strip()
-                        description = description.strip() if has_description else ""
-
-                        job_key = (
-                            normalize(company),
-                            normalize(title)
-                        )
-
-                        if job_key in seen_api_jobs and job_key not in existing_jobs:
-                            diagnostics["duplicate_api"] += 1
-                            page_skipped += 1
-
-                            record_rejection(
-                                "duplicate_api",
-                                title,
-                                company
-                            )
-                            continue
-
-                        seen_api_jobs.add(job_key)
-
-                        relevance, reason = classify_relevance(
-                            title,
-                            description
-                        )
-
-                        is_current = get_value(job_data.get("currentness")) == "current"
-
-                        if job_key in existing_jobs:
-                            diagnostics["duplicate_database"] += 1
-                            page_skipped += 1
-
-                            record_rejection(
-                                "duplicate_database",
-                                title,
-                                company
+                                description
                             )
 
-                            # Refresh known postings and attach any newly discovered postings.
-                            if not DRY_RUN:
-                                extracted = extract_all_postings(job_data)
-                                if extracted["postings"]:
-                                    existing_job_id = existing_jobs[job_key]
-                                    with Session(engine) as db_session:
+                            is_current = get_value(job_data.get("currentness")) == "current"
+
+                            if job_key in existing_jobs:
+                                diagnostics["duplicate_database"] += 1
+                                page_skipped += 1
+
+                                record_rejection(rejected_titles,
+                                    "duplicate_database",
+                                    title,
+                                    company
+                                )
+
+                                # Refresh known postings and attach any newly discovered postings.
+                                if not DRY_RUN:
+                                    extracted = extract_all_postings(job_data)
+                                    if extracted["postings"]:
+                                        existing_job_id = existing_jobs[job_key]
                                         existing_job = db_session.get(Job, existing_job_id)
                                         if existing_job is not None:
                                             changed_postings = upsert_postings_for_job(
@@ -2057,89 +2147,89 @@ def fetch_more_jobs():
                                                     existing_job.date_verified = extracted["primary_date"]
 
                                             if changed_postings or changed_ids:
-                                                db_session.commit()
                                                 diagnostics["headcount_ids_saved"] += changed_ids
                                             if changed_postings:
                                                 diagnostics["postings_saved"] += changed_postings
-                                                diagnostics["existing_jobs_enriched"] += 1
+                                                updated_ids.add(existing_job_id)
+                                                diagnostics["existing_jobs_enriched"] = len(updated_ids.difference(inserted_ids, page_ids))
 
-                            continue
+                                continue
 
-                        if relevance == "EXCLUDE":
-                            diagnostics["excluded"] += 1
-                            page_skipped += 1
+                            if relevance == "EXCLUDE":
+                                diagnostics["excluded"] += 1
+                                page_skipped += 1
 
-                            record_rejection(
-                                "excluded",
+                                record_rejection(rejected_titles,
+                                    "excluded",
+                                    title,
+                                    company
+                                )
+                                continue
+
+                            if not is_current:
+                                continue
+
+                            category = classify_job_category(
                                 title,
-                                company
-                            )
-                            continue
-
-                        if not is_current:
-                            continue
-
-                        category = classify_job_category(
-                            title,
-                            description
-                        )
-
-                        experience = classify_experience_level(
-                            title,
-                            description
-                        )
-
-                        if relevance == "REVIEW":
-                            diagnostics["review"] += 1
-                            page_review += 1
-
-                            record_rejection(
-                                "review",
-                                title,
-                                company
+                                description
                             )
 
-                            print(
-                                f"Review: {title} "
+                            experience = classify_experience_level(
+                                title,
+                                description
+                            )
+
+                            if relevance == "REVIEW":
+                                diagnostics["review"] += 1
+                                page_review += 1
+
+                                record_rejection(rejected_titles,
+                                    "review",
+                                    title,
+                                    company
+                                )
+
+                                report(
+                                    f"Review: {title} "
+                                    f"| {category} "
+                                    f"| {experience} "
+                                    f"| {reason}"
+                                )
+                                continue
+
+                            diagnostics["eligible"] += 1
+
+                            if category not in category_counts:
+                                category_counts[category] = 0
+
+                            category_counts[category] += 1
+
+                            if experience not in experience_counts:
+                                experience_counts[experience] = 0
+
+                            experience_counts[experience] += 1
+
+                            report(
+                                f"Eligible: {title} "
                                 f"| {category} "
-                                f"| {experience} "
-                                f"| {reason}"
+                                f"| {experience}"
                             )
-                            continue
 
-                        diagnostics["eligible"] += 1
+                            if DRY_RUN:
+                                continue
 
-                        if category not in category_counts:
-                            category_counts[category] = 0
+                            extracted = extract_all_postings(job_data)
 
-                        category_counts[category] += 1
+                            new_job = Job(
+                                postings=[],
+                                company_name=company,
+                                job_title=title,
+                                description=description,
+                                location=extracted["primary_location"] or None,
+                                application_url=extracted["primary_url"] or None,
+                                date_verified=extracted["primary_date"] or None
+                            )
 
-                        if experience not in experience_counts:
-                            experience_counts[experience] = 0
-
-                        experience_counts[experience] += 1
-
-                        print(
-                            f"Eligible: {title} "
-                            f"| {category} "
-                            f"| {experience}"
-                        )
-
-                        if DRY_RUN:
-                            continue
-
-                        extracted = extract_all_postings(job_data)
-
-                        new_job = Job(
-                            company_name=company,
-                            job_title=title,
-                            description=description,
-                            location=extracted["primary_location"] or None,
-                            application_url=extracted["primary_url"] or None,
-                            date_verified=extracted["primary_date"] or None
-                        )
-
-                        with Session(engine) as db_session:
                             db_session.add(new_job)
                             db_session.flush()
 
@@ -2154,33 +2244,47 @@ def fetch_more_jobs():
                                 get_value(job_data.get("job_id")),
                                 extracted["postings"],
                             )
-                            db_session.commit()
                             diagnostics["headcount_ids_saved"] += changed_ids
                             existing_jobs[job_key] = new_job.id
+                            page_ids.append(new_job.id)
 
-                        diagnostics["inserted"] += 1
-                        diagnostics["postings_saved"] += changed_postings
-                        page_added += 1
+                            diagnostics["inserted"] += 1
+                            diagnostics["postings_saved"] += changed_postings
+                            page_added += 1
 
-                        if (
-                            extracted["primary_location"]
-                            or extracted["primary_url"]
-                            or extracted["primary_date"]
-                        ):
-                            diagnostics["metadata_saved"] += 1
+                            if (
+                                extracted["primary_location"]
+                                or extracted["primary_url"]
+                                or extracted["primary_date"]
+                            ):
+                                diagnostics["metadata_saved"] += 1
 
-                    print(f"New jobs this page: {page_added}")
-                    print(f"Review jobs this page: {page_review}")
-                    print(f"Skipped records this page: {page_skipped}")
+                    inserted_ids.extend(page_ids)
+                    report(f"New jobs this page: {page_added}")
+                    report(f"Review jobs this page: {page_review}")
+                    report(f"Skipped records this page: {page_skipped}")
 
-                    print(
+                    report(
                         f"Eligible jobs so far: "
                         f"{diagnostics['eligible']}"
                     )
 
-                    cursor = data.get("next_cursor")
-
+                    # Only advance once every record on this page was processed.
+                    depth += 1
+                    cursor = next_cursor
+                    if page_number == 1 and cursor and saved and saved.next_cursor:
+                        if saved.filters == filters and saved.snapshot == snapshot:
+                            cursor, depth = saved.next_cursor, saved.last_page
+                        else:
+                            diagnostics["cursor_resets"] += 1
+                    if cursor in seen_cursors:
+                        diagnostics["failed_pages"] += 1
+                        diagnostics["cursor_resets"] += 1
+                        save_progress(search_title, filters, snapshot, None, depth)
+                        break
+                    save_progress(search_title, filters, snapshot, cursor, depth)
                     if not cursor:
+                        diagnostics["completed_searches"] += 1
                         break
 
                     time.sleep(1)
@@ -2194,16 +2298,12 @@ def fetch_more_jobs():
                     break
 
             if not DRY_RUN:
-                recheck_saved_jobs(api_session)
+                recheck_saved_jobs(api_session, diagnostics, updated_ids)
+                diagnostics["existing_jobs_enriched"] = len(updated_ids.difference(inserted_ids))
 
-        except RuntimeError as error:
-            print(f"API stopped: {error}")
-
-        except Exception as error:
-            print(
-                "Unexpected error while fetching jobs: "
-                f"{type(error).__name__}: {error}"
-            )
+        except RuntimeError:
+            diagnostics["failed_pages"] += 1
+            raise
 
     with Session(engine) as session:
         total_jobs = session.scalar(
@@ -2213,7 +2313,7 @@ def fetch_more_jobs():
             select(func.count()).select_from(Posting)
         )
 
-    print_diagnostic_report(
+    print_diagnostic_report(diagnostics, missing_field_counts, rejected_titles, category_counts, experience_counts,
         total_received,
         total_jobs,
         total_postings,
@@ -2222,5 +2322,37 @@ def fetch_more_jobs():
     )
 
 
+
+
+def verify_saved_jobs(diagnostics, inserted_ids):
+    """Use the same bounded rotation without running discovery searches."""
+    api_key = headcount_key()
+    if not api_key:
+        raise RuntimeError("HEADCOUNTLABS_API_KEY not found.")
+    diagnostics["failed_rechecks"] = 0
+    updated_ids = set()
+    with requests.Session() as api_session:
+        api_session.headers.update({"Authorization": f"Bearer {api_key}"})
+        recheck_saved_jobs(api_session, diagnostics, updated_ids)
+    diagnostics["received"] = diagnostics["availability"]["attempted"]
+    diagnostics["existing_jobs_enriched"] = len(updated_ids)
+
+
+def fetch_more_jobs(*, verify_only=False):
+    if __package__:
+        from .automation import run
+    else:
+        from automation import run
+    if verify_only:
+        return run(engine, verify_saved_jobs, workflow="Availability verification")
+    return run(engine, collect)
+
+
 if __name__ == "__main__":
-    fetch_more_jobs()
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--verify-only", action="store_true", help="Only recheck saved jobs")
+    result = fetch_more_jobs(verify_only=parser.parse_args().verify_only)
+    report(result)
+    sys.exit(0 if result["status"] == "SUCCESS" else 1)

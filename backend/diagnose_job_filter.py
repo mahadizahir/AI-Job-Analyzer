@@ -1,19 +1,20 @@
 
 from requests import Session
+from backend.settings import headcount_key
 
 from backend.fetch_more_jobs import (
-    API_KEY,
     API_URL,
     PAGE_SIZE,
     get_value,
     normalize,
-    is_relevant_job,
+    classify_relevance,
     load_existing_jobs
 )
 
 
 def diagnose():
-    if not API_KEY:
+    api_key = headcount_key()
+    if not api_key:
         print("HEADCOUNTLABS_API_KEY not found.")
         return
 
@@ -27,7 +28,7 @@ def diagnose():
     }
 
     headers = {
-        "Authorization": f"Bearer {API_KEY}"
+        "Authorization": f"Bearer {api_key}"
     }
 
     with Session() as api_session:
@@ -84,7 +85,7 @@ def diagnose():
             status = "MISSING REQUIRED FIELDS"
             counts["missing_fields"] += 1
 
-        elif not is_relevant_job(title):
+        elif classify_relevance(title, description)[0] != "KEEP":
             status = "IRRELEVANT TITLE"
             counts["irrelevant_title"] += 1
 
