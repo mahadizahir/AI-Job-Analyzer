@@ -1,0 +1,35 @@
+﻿.ops {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 18px;
+  padding: clamp(14px, 3vw, 32px);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.ops form, .ops summary { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.ops summary { cursor: pointer; justify-content: space-between; }
+.ops summary::before { content: "+"; color: var(--accent-primary); }
+.ops details[open] summary::before { content: "−"; }
+.ops details { padding: 16px 0; border-bottom: 1px solid var(--border-subtle); }
+.ops b { margin-left: auto; color: var(--accent-primary); }
+.ops pre { white-space: pre-wrap; background: var(--bg-subtle); padding: 14px; }
+.ops input, .ops select { max-width: 100%; border: 1px solid var(--border-strong); border-radius: 9px; padding: 11px; font: inherit; }
+.ops-metrics { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); margin: 18px 0; }
+.ops-metrics div { background: var(--bg-hover); border-radius: 12px; padding: 16px; }
+.ops strong { display: block; font-size: 20px; color: var(--text-primary); margin-top: 6px; }
+.ops h3, .ops p, .ops form { margin: 16px 0; }
+.ops progress { width: 100%; accent-color: var(--accent-primary); }
+.ops [role=alert] { color: #b42318; }
+.ops .FAILED { color: #b42318; }
+.ops .SUCCESS { color: var(--success-text); }
+.ops .PARTIAL_SUCCESS { color: #975400; }
+.application-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; padding: 12px 0; gap: 8px; border-bottom: 1px solid var(--border-subtle); }
+.availability-warning { font-size: 12px; background: #fff5dc; color: #85490a; padding: 4px 9px; border-radius: 10px; }
+.ops-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+.ops-tabs button { border: 1px solid var(--border-subtle); background: white; color: var(--text-secondary); padding: 10px 14px; border-radius: 10px; cursor: pointer; }
+.ops-tabs button[aria-pressed=true] { background: var(--accent-primary); color: white; }
+
+.bookmark-wrap { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.bookmark-wrap [role=alert] { color: #b42318; }
+.bookmark-button { gap: 6px; white-space: nowrap; }
+.bookmark-button[aria-pressed=true] { background: var(--bg-hover); color: var(--accent-primary); }

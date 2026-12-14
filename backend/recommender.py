@@ -1,7 +1,7 @@
 import hashlib
 import json
 import re
-from datetime import date, datetime, timedelta, timezone
+from threading import Lock
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +10,7 @@ from sentence_transformers import SentenceTransformer
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from backend.availability import is_recommendable, application_options, is_valid_url, verification
 from backend.database import engine
 from backend.models import Job, Posting
 
@@ -20,7 +21,21 @@ CACHE_PATH = BASE_DIR / "job_embeddings_cache.npz"
 
 MODEL_NAME = "all-MiniLM-L6-v2"
 
-model = SentenceTransformer(MODEL_NAME)
+_model = None
+_model_lock = Lock()
+
+
+def get_model():
+    """Load once, preferring cached weights without Hub metadata requests."""
+    global _model
+    with _model_lock:
+        if _model is None:
+            try:
+                _model = SentenceTransformer(MODEL_NAME, local_files_only=True)
+            except OSError:
+                # A new installation still needs its first download.
+                _model = SentenceTransformer(MODEL_NAME)
+        return _model
 
 
 # Curated IT skills vocabulary: (Display Label, Regex Pattern)
@@ -98,8 +113,8 @@ def serialize_posting(posting: Posting) -> dict:
         "api_posting_id": posting.api_posting_id,
         "source_posting_id": posting.source_posting_id,
         "posting_source": posting.posting_source,
-        "posting_url": posting.posting_url,
-        "application_url": posting.application_url,
+        "posting_url": posting.posting_url if is_valid_url(posting.posting_url) else None,
+        "application_url": posting.application_url if is_valid_url(posting.application_url) else None,
         "location": posting.location,
         "posting_status": posting.posting_status,
         "latest_check_result": posting.latest_check_result,
@@ -110,69 +125,8 @@ def serialize_posting(posting: Posting) -> dict:
     }
 
 
-def is_usable_posting(posting: Posting) -> bool:
-    status = (posting.posting_status or "").strip().lower()
-    check_result = (posting.latest_check_result or "").strip().lower()
-    return status not in ("no_longer_listed", "closed", "expired", "delisted") and check_result not in (
-        "closed", "expired", "broken"
-    )
-
-
-APPLICATION_DEADLINE_PATTERN = re.compile(
-    r"\b(?:apply\s+(?:before|by)|application\s+(?:deadline|closing date)|"
-    r"closing date(?:\s+for applications)?)"
-    r"\s*(?::|-|\bis\b)?\s*\*{0,2}"
-    r"(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4}|"
-    r"\d{1,2}\s+[a-z]+\s+\d{4}|[a-z]+\s+\d{1,2},?\s+\d{4})\b",
-    re.IGNORECASE,
-)
-APPLICATION_DATE_FORMATS = (
-    "%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%m-%d-%Y",
-    "%d %B %Y", "%d %b %Y", "%B %d %Y", "%b %d %Y",
-)
-MALAYSIA_TIME = timezone(timedelta(hours=8))
-
-
-def get_application_deadline(description: str | None) -> date | None:
-    candidates = []
-    for raw_date in APPLICATION_DEADLINE_PATTERN.findall(description or ""):
-        normalized = " ".join(raw_date.replace(",", "").split())
-        for date_format in APPLICATION_DATE_FORMATS:
-            try:
-                candidates.append(datetime.strptime(normalized, date_format).date())
-            except ValueError:
-                continue
-
-    # An ambiguous numeric date may be month-first or day-first.
-    # Keep the listing visible through the latest plausible deadline.
-    return max(candidates, default=None)
-
-
-def is_visible_job(job: Job, *, today: date | None = None) -> bool:
-    deadline = get_application_deadline(job.description)
-    if deadline is not None:
-        today = today or datetime.now(MALAYSIA_TIME).date()
-        if deadline < today:
-            return False
-
-    return not job.postings or any(is_usable_posting(posting) for posting in job.postings)
-
-
 def serialize_postings(postings: list[Posting]) -> list[dict]:
-    ranked = sorted(
-        (posting for posting in postings if is_usable_posting(posting)),
-        key=lambda p: (
-            bool(p.application_url or p.posting_url),
-            p.posting_status == "listed",
-            p.latest_check_result == "available",
-            bool(p.application_url),
-            bool(p.posting_url),
-            bool(p.location)
-        ),
-        reverse=True
-    )
-
-    return [serialize_posting(p) for p in ranked]
+    return [serialize_posting(p) for p in postings]
 
 
 def get_job_texts(jobs):
@@ -242,7 +196,7 @@ def get_job_embeddings(jobs, job_texts):
 
     print("Generating job embeddings...")
 
-    embeddings = model.encode(
+    embeddings = get_model().encode(
         job_texts,
         convert_to_numpy=True,
         normalize_embeddings=True
@@ -522,7 +476,7 @@ def recommend_jobs(
             .order_by(Job.id)
         ).all()
 
-        jobs = [job for job in jobs if is_visible_job(job)]
+        jobs = [job for job in jobs if is_recommendable(job)]
         if not jobs:
             return []
 
@@ -548,6 +502,7 @@ def recommend_jobs(
         )
 
         # Keep profile within model input limit
+        model = get_model()
         tokens = model.tokenizer.encode(
             resume_profile,
             add_special_tokens=False,
@@ -605,21 +560,14 @@ def recommend_jobs(
                     hybrid_score = min(hybrid_score * 0.8, 0.49)
 
             category = classify_job_type(job.job_title)
-            serialized_postings = serialize_postings(job.postings)
+            fallback_url, options = application_options(job)
+            serialized_postings = serialize_postings(options)
             primary_posting = (
                 serialized_postings[0] if serialized_postings else None
             )
 
             fallback_location = (
                 primary_posting["location"] if primary_posting else None
-            )
-            fallback_url = (
-                (
-                    primary_posting["application_url"]
-                    or primary_posting["posting_url"]
-                )
-                if primary_posting
-                else None
             )
             fallback_date = (
                 primary_posting["latest_checked_at"][:10]
@@ -634,10 +582,11 @@ def recommend_jobs(
                 "id": job.id,
                 "company_name": job.company_name,
                 "job_title": job.job_title,
+                **verification(job),
                 "description": job.description,
                 "work_description": job.work_description,
                 "location": job.location or fallback_location,
-                "application_url": fallback_url if job.postings else job.application_url,
+                "application_url": fallback_url,
                 "date_verified": job.date_verified or fallback_date,
                 "postings": serialized_postings,
                 "similarity_score": hybrid_score,

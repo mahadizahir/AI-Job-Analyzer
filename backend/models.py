@@ -15,7 +15,7 @@ class Job(Base):
 
     company_name: Mapped[str] = mapped_column(String(200))
 
-    job_title: Mapped[str] = mapped_column(String(200))
+    job_title: Mapped[str] = mapped_column(Text)
 
     description: Mapped[str] = mapped_column(Text)
 
@@ -105,6 +105,18 @@ class Posting(Base):
     )
 
 
+    verification: Mapped["PostingVerification | None"] = relationship(
+        lazy="selectin", cascade="all, delete-orphan"
+    )
+
+
+class PostingVerification(Base):
+    __tablename__ = "posting_verifications"
+
+    posting_id: Mapped[int] = mapped_column(ForeignKey("postings.id", ondelete="CASCADE"), primary_key=True)
+    confirmed_at: Mapped[str]
+
+
 class HeadcountPostingJob(Base):
     __tablename__ = "headcount_posting_jobs"
 
@@ -120,3 +132,35 @@ class HeadcountJobRecheck(Base):
 
     provider_job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     last_attempted_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class AutomationExecution(Base):
+    __tablename__ = "automation_executions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    workflow: Mapped[str] = mapped_column(default="Job ingestion")
+    request_key: Mapped[str | None] = mapped_column(unique=True)
+    active: Mapped[str | None] = mapped_column(unique=True)
+    status: Mapped[str] = mapped_column(index=True)
+    started: Mapped[str]
+    completed: Mapped[str | None]
+    duration: Mapped[float | None]
+    processed: Mapped[int] = mapped_column(default=0)
+    inserted: Mapped[int] = mapped_column(default=0)
+    updated: Mapped[int] = mapped_column(default=0)
+    duplicates: Mapped[int] = mapped_column(default=0)
+    invalid: Mapped[int] = mapped_column(default=0)
+    failed_requests: Mapped[int] = mapped_column(default=0)
+    error: Mapped[str | None]
+    summary: Mapped[str] = mapped_column(Text, default="{}")
+
+
+class JobFetchProgress(Base):
+    __tablename__ = "job_fetch_progress"
+
+    keyword: Mapped[str] = mapped_column(primary_key=True)
+    filters: Mapped[str] = mapped_column(Text)
+    snapshot: Mapped[str | None]
+    next_cursor: Mapped[str | None] = mapped_column(Text)
+    last_page: Mapped[int]
+    updated_at: Mapped[str]

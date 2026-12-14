@@ -1,7 +1,8 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
+import Operations, { Tracker } from "./Operations";
 
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = import.meta.env.VITE_API_BASE || (window.location.port === "5174" ? "http://127.0.0.1:8010" : "http://127.0.0.1:8000");
 
 /* ==========================================
    DATA NORMALIZATION & CLASSIFICATION HELPERS
@@ -334,6 +335,7 @@ function Icon({ name, size = 16 }) {
    ========================================== */
 
 function JobCard({
+  bookmark,
   job,
   rank = null,
   onGenerateExplanation = null,
@@ -381,6 +383,7 @@ function JobCard({
             <div className="job-title-row">
               {rank !== null && <span className="job-rank-tag">#{rank}</span>}
               <h3 className="job-title">{job.job_title}</h3>
+              {bookmark}
             </div>
 
             <div className="job-meta-row">
@@ -407,6 +410,12 @@ function JobCard({
 
             <div className="job-card-badges">
               <span className={roleBadge.className}>{roleBadge.label}</span>
+              {job.last_verified_at && <span className="job-meta-muted">
+                Last verified {new Date(job.last_verified_at).toLocaleString()}
+              </span>}
+              {job.stale && <span className="availability-warning">
+                {job.last_verified_at ? "Verification overdue" : "Availability unverified"}
+              </span>}
               {tierBadge && <span className={tierBadge.className}>{tierBadge.label}</span>}
             </div>
           </div>
@@ -586,7 +595,7 @@ function JobCard({
                         }`}
                       >
                         {posting.latest_check_result === "available" &&
-                          "Verified active"}
+                          "Previously available"}
                         {isUnavailable &&
                           `Status: ${posting.latest_check_result}`}
                         {checkedDate &&
@@ -763,7 +772,7 @@ function CareerChat({ jobs, resumeFile, isOpen }) {
       <form onSubmit={ask} className="match-chat-form">
         <label htmlFor="match-chat-question">Your question</label>
         {hasMatches && (
-          <span className="match-chat-status">DeepSeek uses excerpts from your résumé and the selected listings.</span>
+          <span className="match-chat-status">Groq uses excerpts from your résumé and the selected listings.</span>
         )}
         <textarea
           id="match-chat-question"
@@ -787,6 +796,57 @@ function CareerChat({ jobs, resumeFile, isOpen }) {
 
 function App() {
   const [activeNav, setActiveNav] = useState("overview");
+  const [records, setRecords] = useState(() => {
+    try {
+      const rows = JSON.parse(sessionStorage.getItem("careerlens.tracker") || "[]");
+      return Array.isArray(rows) ? rows : [];
+    } catch {
+      return [];
+    }
+  });
+  useEffect(() => {
+    try {
+      if (records.length) sessionStorage.setItem("careerlens.tracker", JSON.stringify(records));
+      else sessionStorage.removeItem("careerlens.tracker");
+    } catch {
+      // Keep using in-memory bookmarks when browser storage is disabled.
+    }
+  }, [records]);
+
+  function removeJob(id) {
+    setRecords(rows => rows.filter(row => row.id !== id));
+  }
+
+  function saveJob(job, updated) {
+    const entry = { id: job.id, title: job.job_title, company: job.company_name,
+      stage: "Saved", updated };
+    setRecords(rows => rows.some(row => row.id === job.id) ? rows : [entry, ...rows]);
+  }
+
+  function changeStage(id, stage) {
+    const updated = Date.now();
+    setRecords(rows => rows.map(row => row.id === id ? { ...row, stage, updated } : row));
+  }
+
+  function bookmarkFor(job) {
+    const id = job.id;
+    const stage = records.find(row => row.id === id)?.stage;
+    const tracked = stage && stage !== "Saved";
+    const action = tracked ? "View in Application Tracker" : stage ? "Remove bookmark" : "Save job";
+    return <span className="bookmark-wrap">
+      <button type="button" className="btn btn-secondary btn-sm bookmark-button"
+        title={action} aria-label={action + " - " + job.job_title}
+        aria-pressed={tracked ? undefined : Boolean(stage)}
+        onClick={() => tracked ? navigateTo("applications") : stage ? removeJob(id) : saveJob(job, Date.now())}>
+        <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"
+          fill={stage ? "currentColor" : "none"} stroke="currentColor" strokeWidth="2">
+          <path d="M5 4a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v17l-7-5-7 5Z" />
+        </svg>
+        {stage || "Save"}
+      </button>
+    </span>;
+  }
+
   const [chatMode, setChatMode] = useState("general");
   const [chatOpen, setChatOpen] = useState(false);
   const chatLauncherRef = useRef(null);
@@ -798,6 +858,7 @@ function App() {
   }, [chatOpen]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  const [revision, setRevision] = useState(0);
   const [jobs, setJobs] = useState([]);
   const [loadingJobs, setLoadingJobs] = useState(true);
   const [jobsError, setJobsError] = useState("");
@@ -831,7 +892,16 @@ function App() {
         }
         const data = await res.json();
         if (active) {
-          setJobs(Array.isArray(data) ? data : []);
+          setJobsError("");
+          if (!Array.isArray(data)) throw new Error("Invalid job listing response.");
+          setJobs(data);
+          const current = new Map(data.map(job => [job.id, job]));
+          setAnalysisResult(previous => previous && ({
+            ...previous,
+            recommendedJobs: previous.recommendedJobs
+              .filter(job => current.has(job.id))
+              .map(job => ({ ...job, ...current.get(job.id) }))
+          }));
         }
       } catch (err) {
         if (active) {
@@ -845,10 +915,14 @@ function App() {
     }
 
     loadJobs();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) loadJobs();
+    }, 15 * 60 * 1000);
     return () => {
+      window.clearInterval(timer);
       active = false;
     };
-  }, []);
+  }, [revision]);
 
   const stats = useMemo(() => {
     let totalLinks = 0;
@@ -1105,7 +1179,9 @@ function App() {
       label: "Job Explorer",
       icon: "briefcase",
       badge: stats.totalJobs > 0 ? stats.totalJobs : null
-    }
+    },
+    { id: "automation", label: "Automation Centre", icon: "dashboard" },
+    { id: "applications", label: "Application Tracker", icon: "briefcase" }
   ];
 
   const hasJobMatches = Boolean(analysisResult?.recommendedJobs.length);
@@ -1234,6 +1310,9 @@ function App() {
             </div>
           )}
 
+          {activeNav === "applications" && <Tracker records={records} save={changeStage}
+            remove={removeJob} reset={() => setRecords([])} />}
+          {activeNav === "automation" && <Operations base={API_BASE} onIngest={() => setRevision(n => n + 1)} />}
           {activeNav === "overview" && (
             <div>
               <section className="overview-hero" aria-labelledby="overview-title">
@@ -1350,6 +1429,7 @@ function App() {
                                 {job.matched_skills?.length || 0} matched skills
                               </div>
                             </div>
+                            {bookmarkFor(job)}
                             <button
                               type="button"
                               className="btn btn-secondary btn-sm"
@@ -1846,7 +1926,7 @@ function App() {
                       )}
                       <div className="job-stack">
                         {roles.map((job) => (
-                          <JobCard
+                          <JobCard bookmark={bookmarkFor(job)}
                             key={job.id}
                             job={job}
                             rank={label ? null : analysisResult.recommendedJobs.findIndex((item) => item.id === job.id) + 1}
@@ -2005,7 +2085,7 @@ function App() {
                 <>
                   <div className="job-stack">
                     {filteredJobs.slice(0, visibleCount).map((job) => (
-                      <JobCard key={job.id} job={job} />
+                      <JobCard bookmark={bookmarkFor(job)} key={job.id} job={job} />
                     ))}
                   </div>
 
