@@ -8,9 +8,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 if __package__:
+    from .database import initialize_empty_database
     from .notifications import notify
     from .models import AutomationExecution as Run, Base
 else:
+    from database import initialize_empty_database
     from notifications import notify
     from models import AutomationExecution as Run, Base
 
@@ -34,7 +36,7 @@ class Busy(Exception):
 
 
 def run(engine, collect, key=None, *, workflow="Job ingestion"):
-    Base.metadata.create_all(engine)
+    initialize_empty_database(engine, Base.metadata)
     with Session(engine, expire_on_commit=False) as db:
         row = Run(
             workflow=workflow, active="ingestion", request_key=key, status="RUNNING", started=now()
@@ -48,7 +50,9 @@ def run(engine, collect, key=None, *, workflow="Job ingestion"):
                 previous = db.scalar(select(Run).where(Run.request_key == key))
                 if previous and previous.completed:
                     return serialize(previous)
-            raise Busy from None
+            if db.scalar(select(Run.id).where(Run.active == "ingestion")) is not None:
+                raise Busy from None
+            raise
 
         start = time.monotonic()
         counts, ids = {}, []
@@ -87,6 +91,9 @@ def run(engine, collect, key=None, *, workflow="Job ingestion"):
         row.active = None
         db.commit()
         result = serialize(row)
-        logging.getLogger(__name__).info(json.dumps({"execution": row.id, "status": row.status}))
+        logging.getLogger(__name__).info(
+            "execution=%s workflow=%s status=%s seconds=%s inserted=%s failed_requests=%s",
+            row.id, workflow, row.status, row.duration, row.inserted, row.failed_requests,
+        )
         notify(engine, result, ids, bool(key and key.startswith("daily-")))
         return result

@@ -1,7 +1,13 @@
-# powershell -ExecutionPolicy Bypass -File .\start_project.ps1
+#powershell -ExecutionPolicy Bypass -File .\start_project.ps1
+#powershell -ExecutionPolicy Bypass -File .\start_project.ps1
+param([ValidateSet('sqlite', 'neon')][string]$Database = 'sqlite')
 $ErrorActionPreference = 'Stop'
-$pythonPath = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python314\python.exe'
-
+. "$PSScriptRoot\local_python.ps1"
+$pythonPath = Get-CareerLensPython
+$npm = (Get-Command npm.cmd -ErrorAction Stop).Source
+if (-not (Test-Path "$PSScriptRoot\frontend\node_modules\vite")) {
+    throw 'Run npm.cmd ci --prefix frontend first.'
+}
 function Test-CareerLensService {
     param([int]$Port, [string]$Path, [string]$Marker)
 
@@ -12,7 +18,7 @@ function Test-CareerLensService {
     try {
         $response = Invoke-WebRequest -UseBasicParsing -Uri "$url$Path" -TimeoutSec 5 -MaximumRedirection 0
         if ($response.Content.Contains($Marker)) {
-            if ($Port -eq 5174) {
+            if ($Port -eq 5173) {
                 $entry = Invoke-WebRequest -UseBasicParsing -Uri "$url/src/main.jsx" -TimeoutSec 10
                 $module = [regex]::Match($entry.Content, '/node_modules/\.vite/[^"''\s]*react-dom_client\.js[^"''\s]*').Value
                 if ($module) {
@@ -28,15 +34,27 @@ function Test-CareerLensService {
     throw "Port $Port is occupied. Wait for startup to finish or check the process using that port. No process was stopped."
 }
 
-$backendRunning = Test-CareerLensService 8010 '/openapi.json' '/automation/stats'
-$frontendRunning = Test-CareerLensService 5174 '/src/App.jsx' 'Automation Centre'
+$backendRunning = Test-CareerLensService 8000 '/openapi.json' '/automation/stats'
+$frontendRunning = Test-CareerLensService 5173 '/src/App.jsx' 'Automation Centre'
+
 
 if (-not $backendRunning) {
-    Start-Process powershell -WorkingDirectory $PSScriptRoot -ArgumentList "-NoExit", "-Command", "`$env:CAREERLENS_LOCAL_UI='1'; & '$pythonPath' -m uvicorn backend.main:app --host 127.0.0.1 --port 8010 --no-proxy-headers --reload"
+    & $pythonPath -c "import fastapi, uvicorn, sqlalchemy, dotenv, pypdf, openai, multipart, requests, importlib.util; assert importlib.util.find_spec('sentence_transformers')"
+    if ($LASTEXITCODE) { throw 'Install requirements.txt with the project interpreter.' }
+    $env:CAREERLENS_DB = $Database
+    $env:CAREERLENS_LOCAL_UI = '1'
+    $server = Start-Process -FilePath $pythonPath -WorkingDirectory $PSScriptRoot -PassThru -ArgumentList '-m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers'
+    for ($i = 0; $i -lt 120; $i++) {
+        if ($server.HasExited) { throw 'FastAPI exited during startup. Run the manual command in README.md to inspect errors.' }
+        if (Test-CareerLensService 8000 '/openapi.json' '/automation/stats') { break }
+        Start-Sleep -Seconds 1
+    }
+    if ($i -eq 120) { throw 'FastAPI startup timed out.' }
+} else {
+    Write-Host 'Using the running API with its existing database settings. Restart it to change providers.'
 }
 
 if (-not $frontendRunning) {
-    Start-Process powershell -WorkingDirectory (Join-Path $PSScriptRoot 'frontend') -ArgumentList "-NoExit", "-Command", "if (Get-Command fnm -ErrorAction SilentlyContinue) { fnm env --shell powershell | Out-String | Invoke-Expression; fnm use 24 }; npm.cmd run dev -- --host 127.0.0.1 --port 5174 --strictPort --force"
+    Start-Process -FilePath $npm -WorkingDirectory (Join-Path $PSScriptRoot 'frontend') -ArgumentList 'run dev -- --host 127.0.0.1 --port 5173 --strictPort'
 }
-
-Write-Host 'Open http://127.0.0.1:5174 once both services are ready.'
+Write-Host 'Open http://localhost:5173 and http://localhost:8000/docs'

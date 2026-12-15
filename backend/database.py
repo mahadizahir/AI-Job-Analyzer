@@ -1,7 +1,7 @@
 ﻿from pathlib import Path
 
 from dotenv import dotenv_values
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import make_url
@@ -52,6 +52,12 @@ def configured_engine():
 def upsert(session, table):
     insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
     return insert(table)
+
+
+def initialize_empty_database(bind, metadata):
+    """Bootstrap a fresh installation. Never migrate an existing catalog on startup."""
+    if not inspect(bind).get_table_names():
+        metadata.create_all(bind)
 
 
 engine = configured_engine()

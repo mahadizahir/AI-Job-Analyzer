@@ -8,12 +8,12 @@ if __package__:
     from .fetch_more_jobs import is_valid_date, is_valid_url, normalize
     from .deadlines import get_application_deadline
     from .availability import expiry_reason, verification, is_visible_job
-    from .models import Job
+    from .models import Job, Posting
 else:
     from fetch_more_jobs import is_valid_date, is_valid_url, normalize
     from deadlines import get_application_deadline
     from availability import expiry_reason, verification, is_visible_job
-    from models import Job
+    from models import Job, Posting
 
 
 def inspect_job(job, seen):
@@ -28,8 +28,10 @@ def inspect_job(job, seen):
     ):
         if not normalize(value):
             errors.append("Missing " + label)
-    urls = [job.application_url] + [p.application_url or p.posting_url for p in job.postings]
-    if not any(urls):
+    urls = [job.application_url] + [
+        url for p in job.postings for url in (p.application_url, p.posting_url)
+    ]
+    if not any(normalize(url) for url in urls):
         errors.append("Missing application URL")
     elif any(url and not is_valid_url(url) for url in urls):
         errors.append("Invalid application URL")
@@ -87,7 +89,10 @@ def inspect_job(job, seen):
 def audit(db):
     rows, categories, seen = [], Counter(), set()
     valid = missing = duplicates = expired = 0
-    for job in db.scalars(select(Job).options(selectinload(Job.postings)).order_by(Job.id)):
+    query = select(Job).options(
+        selectinload(Job.postings).selectinload(Posting.verification)
+    ).order_by(Job.id)
+    for job in db.scalars(query):
         row = inspect_job(job, seen)
         rows.append(row)
         categories.update(row["errors"] + row["warnings"])

@@ -1,8 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
+import "./Workspace.css";
 import Operations, { Tracker } from "./Operations";
 
-const API_BASE = import.meta.env.VITE_API_BASE || (window.location.port === "5174" ? "http://127.0.0.1:8010" : "http://127.0.0.1:8000");
+import { demo, request } from "./request";
+import { profiles } from "./demo";
+
+const API_BASE = demo ? "" : import.meta.env.VITE_API_BASE || (window.location.port === "5174" ? "http://127.0.0.1:8010" : "http://127.0.0.1:8000");
 
 /* ==========================================
    DATA NORMALIZATION & CLASSIFICATION HELPERS
@@ -180,36 +184,25 @@ function getUniqueLocations(job, postings) {
   );
 }
 
-function getPostingDate(job) {
-  const candidates = [];
+const malaysiaDate = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Kuala_Lumpur", year: "numeric", month: "2-digit", day: "2-digit"
+});
 
-  for (const posting of job.postings || []) {
-    if (posting.source_posted_at) {
-      candidates.push({ label: "Posted", date: posting.source_posted_at.slice(0, 10) });
-    } else if (posting.first_seen_at) {
-      candidates.push({ label: "First seen", date: posting.first_seen_at.slice(0, 10) });
-    } else if (posting.latest_checked_at) {
-      candidates.push({ label: "Last checked", date: posting.latest_checked_at.slice(0, 10) });
-    }
+function PostingAge({ job }) {
+  const today = Date.parse(malaysiaDate.format(new Date()));
+  for (const [field, label] of [["source_posted_at", "Posted"], ["first_seen_at", "First seen"]]) {
+    const date = (job.postings || [])
+      .map(posting => Date.parse(posting[field]))
+      .filter(Number.isFinite)
+      .map(timestamp => malaysiaDate.format(timestamp))
+      .filter(day => Date.parse(day) <= today)
+      .sort().at(-1);
+    if (!date) continue;
+    const days = (today - Date.parse(date)) / 86400000;
+    const age = days === 0 ? "today" : days === 1 ? "1 day ago" : days + " days ago";
+    return <time className="posting-age" dateTime={date} title={label + " " + date}>{label} {age}</time>;
   }
-
-  if (job.date_verified) {
-    candidates.push({ label: "Last checked", date: job.date_verified.slice(0, 10) });
-  }
-
-  return candidates.sort((a, b) => b.date.localeCompare(a.date))[0];
-}
-
-function getAvailableLinkCheckDate(postings) {
-  return (postings || [])
-    .filter((posting) =>
-      posting.latest_check_result?.trim().toLowerCase() === "available" &&
-      (posting.application_url || posting.posting_url) &&
-      posting.latest_checked_at
-    )
-    .map((posting) => posting.latest_checked_at.slice(0, 10))
-    .sort()
-    .at(-1);
+  return null;
 }
 
 function toPercent(score) {
@@ -249,6 +242,10 @@ function Icon({ name, size = 16 }) {
   };
 
   switch (name) {
+    case "flow":
+      return <svg {...props}><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><path d="M10 6h5q3 0 3 3v5M14 18H9q-3 0-3-3v-5"/></svg>;
+    case "tracker":
+      return <svg {...props}><rect x="4" y="3" width="16" height="18" rx="3"/><path d="m8 9 2 2 5-5M8 16h8"/></svg>;
     case "logo":
       return (
         <svg {...props}>
@@ -334,6 +331,29 @@ function Icon({ name, size = 16 }) {
    REFINED JOB RECOMMENDATION CARD COMPONENT
    ========================================== */
 
+// Group titles only. Unrecognised listings remain accessible under Other.
+const categories = [
+  ["Security", /cyber|security|penetration test/i],
+  ["Data & AI", /\b(data|analytics|ai|ml|machine learning|business intelligence)\b/i],
+  ["Cloud & infrastructure", /cloud|devops|network|infrastructure|site reliability|system admin/i],
+  ["Design", /\b(ui|ux|designer|design)\b/i],
+  ["Testing & QA", /\b(qa|test|tester|testing|quality assurance)\b/i],
+  ["Software development", /software|developer|programmer|front.?end|back.?end|full.?stack/i],
+  ["Support", /support|help.?desk|service desk/i],
+  ["Product & projects", /product|project|scrum/i],
+];
+
+function category(job) {
+  return categories.find(([, pattern]) => pattern.test(job.job_title))?.[0] ?? "Other";
+}
+
+function employment(job) {
+  const text = [job.job_title, job.description].join(" ");
+  if (classifyRoleType(job.job_title) === "internship") return "Internship";
+  const match = text.match(/\b(full[- ]time|part[- ]time|freelance|fixed[- ]term|contract(?:ual)? (?:role|position|job)|temporary (?:role|position|job))\b/i);
+  return match ? match[0].replace(/ (role|position|job)$/i, "").replace(" ", "-").toLowerCase() : "Unspecified";
+}
+
 function JobCard({
   bookmark,
   job,
@@ -346,12 +366,6 @@ function JobCard({
     () => getUniqueLocations(job, postings),
     [job, postings]
   );
-  const postingDate = getPostingDate(job);
-  const availableLinkCheckDate = getAvailableLinkCheckDate(job.postings);
-  const showPostingDate = postingDate && (
-    postingDate.label !== "Last checked" || postingDate.date !== availableLinkCheckDate
-  );
-
   const inferredType =
     job.job_type && job.job_type !== "unclassified"
       ? job.job_type
@@ -394,28 +408,14 @@ function JobCard({
                   <span className="job-meta-item">{locations.join(", ")}</span>
                 </>
               )}
-              {showPostingDate && (
-                <>
-                  <span className="meta-divider" aria-hidden="true">{"\u00b7"}</span>
-                  <span className="job-meta-muted">{postingDate.label} {postingDate.date}</span>
-                </>
-              )}
-              {availableLinkCheckDate && (
-                <>
-                  <span className="meta-divider" aria-hidden="true">{"\u00b7"}</span>
-                  <span className="job-meta-muted">Application link checked {availableLinkCheckDate}</span>
-                </>
-              )}
+              <PostingAge job={job} />
             </div>
 
             <div className="job-card-badges">
               <span className={roleBadge.className}>{roleBadge.label}</span>
-              {job.last_verified_at && <span className="job-meta-muted">
-                Last verified {new Date(job.last_verified_at).toLocaleString()}
-              </span>}
-              {job.stale && <span className="availability-warning">
-                {job.last_verified_at ? "Verification overdue" : "Availability unverified"}
-              </span>}
+              {employment(job) !== "Unspecified" && employment(job) !== roleBadge.label &&
+                <span className="badge" title="Inferred from listing text">{employment(job)}</span>}
+              {job.deadline && <span className="availability-warning">Apply by {job.deadline}</span>}
               {tierBadge && <span className={tierBadge.className}>{tierBadge.label}</span>}
             </div>
           </div>
@@ -425,7 +425,7 @@ function JobCard({
           <aside className="score-box" aria-label="Resume alignment ranking score">
             <div className="score-box-top">
               <span className="score-box-label">Ranking score</span>
-              <span className="score-box-value">{matchPercent}/100</span>
+              <span className="score-box-value">{matchPercent}%</span>
             </div>
             <div className="score-progress-track">
               <div
@@ -568,9 +568,6 @@ function JobCard({
                 idx
               );
               const cleanLoc = normalizeLocation(posting.location);
-              const checkedDate = posting.latest_checked_at
-                ? posting.latest_checked_at.slice(0, 10)
-                : "";
               const isUnavailable =
                 posting.latest_check_result === "closed" ||
                 posting.latest_check_result === "broken";
@@ -588,25 +585,10 @@ function JobCard({
                       )}
                     </div>
 
-                    {(posting.latest_check_result || checkedDate) && (
-                      <div
-                        className={`posting-status ${
-                          isUnavailable ? "unavailable" : ""
-                        }`}
-                      >
-                        {posting.latest_check_result === "available" &&
-                          "Previously available"}
-                        {isUnavailable &&
-                          `Status: ${posting.latest_check_result}`}
-                        {checkedDate &&
-                          `${
-                            posting.latest_check_result ? " · " : ""
-                          }Checked ${checkedDate}`}
-                      </div>
-                    )}
+                    {isUnavailable && <div className="posting-status unavailable">Status: {posting.latest_check_result}</div>}
                   </div>
 
-                  <a
+                  {demo ? <span className="badge">Sample listing</span> : <a
                     href={targetUrl}
                     target="_blank"
                     rel="noopener noreferrer"
@@ -616,7 +598,7 @@ function JobCard({
                   >
                     <span>Apply Now</span>
                     <Icon name="external" size={13} />
-                  </a>
+                  </a>}
                 </div>
               );
             })}
@@ -683,9 +665,9 @@ function CareerChat({ jobs, resumeFile, isOpen }) {
         formData.append("question", text);
         formData.append("history", JSON.stringify(history));
         selectedIds.forEach((id) => formData.append("job_ids", id));
-        response = await fetch(`${API_BASE}/match-chat`, { method: "POST", body: formData });
+        response = await request(`${API_BASE}/match-chat`, { method: "POST", body: formData });
       } else {
-        response = await fetch(`${API_BASE}/career-chat`, {
+        response = await request(`${API_BASE}/career-chat`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ question: text, history })
@@ -772,7 +754,7 @@ function CareerChat({ jobs, resumeFile, isOpen }) {
       <form onSubmit={ask} className="match-chat-form">
         <label htmlFor="match-chat-question">Your question</label>
         {hasMatches && (
-          <span className="match-chat-status">Groq uses excerpts from your résumé and the selected listings.</span>
+          <span className="match-chat-status">{demo ? "Sample answers based on the roles you select." : "Groq uses excerpts from your résumé and the selected listings."}</span>
         )}
         <textarea
           id="match-chat-question"
@@ -792,6 +774,70 @@ function CareerChat({ jobs, resumeFile, isOpen }) {
       </form>
     </div>
   );
+}
+
+function Orbit() {
+  return <svg className="orbit" viewBox="0 0 440 330" aria-hidden="true">
+    <defs>
+      <radialGradient id="planet" cx=".32" cy=".2" r=".81">
+        <stop stopColor="#dafaff"/><stop offset=".28" stopColor="#7ec5ff"/>
+        <stop offset=".6" stopColor="#6276ff"/><stop offset=".86" stopColor="#5934d5"/>
+        <stop offset="1" stopColor="#c096ff"/>
+      </radialGradient>
+      <linearGradient id="ring"><stop stopColor="#fff"/><stop offset="1" stopColor="#8584ff"/></linearGradient>
+    </defs>
+    <g transform="translate(220 165) rotate(-23)">
+      {[145,188,224].map(r => <ellipse key={r} rx={r} ry={r*.43} fill="none" stroke="#fff" opacity=".68"/>)}
+      <circle r="107" fill="url(#planet)"/>
+      {Array.from({length: 28}, (_,i) => <ellipse key={i} rx="106" ry="66" transform={`rotate(${i*6.43})`}
+        stroke="white" strokeWidth=".8" opacity=".32" fill="none"/>)}
+      <path d="M-188 0a188 81 0 0 0 376 0" stroke="url(#ring)" strokeWidth="3" fill="none"/>
+      <circle cx="-170" cy="35" r="13" fill="url(#planet)"/>
+      <circle cx="122" cy="-68" r="9" fill="white"/>
+      <circle cx="156" cy="59" r="19" fill="url(#planet)"/>
+    </g>
+    <path fill="white" d="M221 111Q227 159 275 165Q227 171 221 219Q215 171 167 165Q215 159 221 111M266 102Q268 120 286 122Q268 124 266 142Q264 124 246 122Q264 120 266 102"/>
+  </svg>;
+}
+
+function Preview({ job, bookmark }) {
+  const [open, setOpen] = useState(false);
+  const locations = getUniqueLocations(job, getDeduplicatedPostings(job));
+  const skills = job.matched_skills ?? job.skills ?? [];
+  return <div className="preview">
+    {open ? <JobCard job={job} bookmark={bookmark}/> : <>
+      <div className="preview-top">
+        <span className="job-company-mark">{job.company_name?.slice(0,2).toUpperCase() || <Icon name="briefcase"/>}</span>
+        <div><h3>{job.job_title}</h3>{[job.company_name, ...locations].filter(Boolean).join(" / ")}<PostingAge job={job} /></div>
+        {bookmark}
+      </div>
+      <div className="skills-wrap">
+        <span className="badge">{employment(job) === "Unspecified" ? getRoleTypeBadge(classifyRoleType(job.job_title)).label : employment(job)}</span>
+        {typeof job.similarity_score === "number" && <strong>{toPercent(job.similarity_score)}% match</strong>}
+        {skills.slice(0,3).map(skill => <span className={job.matched_skills ? "skill-chip matched" : "skill-chip"} key={skill}>{skill}</span>)}
+      </div>
+    </>}
+    <button className="text-link" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "Hide details" : "View details"} &rarr;</button>
+  </div>;
+}
+
+function Insights({ stats }) {
+  const [tab, setTab] = useState("Skills");
+  const groups = { Skills: stats.skills, Categories: stats.categories, Locations: stats.hiringRegions.filter(([,n]) => n) };
+  const rows = groups[tab];
+  return <section className="card insights">
+    <h2 className="card-title">Career insights</h2>
+    <p className="card-subtitle">{tab === "Categories" ? "Grouped by job title" : tab === "Skills" ? "Listings mentioning each skill" : "Jobs by Malaysian state or territory"}</p>
+    <div className="segments">{Object.keys(groups).map(name =>
+      <button key={name} aria-pressed={tab === name} onClick={() => setTab(name)}>{name}</button>)}</div>
+    <div className="hub-list" key={tab}>
+      {!rows.length && <p>No {tab.toLowerCase()} to show yet.</p>}
+      {rows.map(([label, count]) => <div key={label}>
+        <div className="hub-row-header"><span>{label}</span><b>{count}</b></div>
+        <div className="progress-track"><div className="progress-fill" style={{ width: count / rows[0][1] * 100 + "%" }}/></div>
+      </div>)}
+    </div>
+  </section>;
 }
 
 function App() {
@@ -864,6 +910,8 @@ function App() {
   const [jobsError, setJobsError] = useState("");
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [employmentFilter, setEmploymentFilter] = useState("all");
   const [roleFilter, setRoleFilter] = useState("all");
   const [locationFilter, setLocationFilter] = useState("all");
   const [verifiedOnly, setVerifiedOnly] = useState(false);
@@ -886,7 +934,7 @@ function App() {
 
     async function loadJobs() {
       try {
-        const res = await fetch(`${API_BASE}/jobs`);
+        const res = await request(`${API_BASE}/jobs`);
         if (!res.ok) {
           throw new Error("Unable to load job listings from backend.");
         }
@@ -925,19 +973,25 @@ function App() {
   }, [revision]);
 
   const stats = useMemo(() => {
-    let totalLinks = 0;
-    let internshipCount = 0;
-    let entryCount = 0;
+    const sources = new Set();
+    const skills = new Map();
+    const groups = new Map();
+    const types = new Set();
+    let verified = 0;
     const locations = new Set();
     const regionCounts = new Map(Object.keys(MALAYSIAN_REGIONS).map((region) => [region, 0]));
 
     for (const job of jobs) {
       const postings = getDeduplicatedPostings(job);
-      totalLinks += postings.length;
-
-      const roleType = classifyRoleType(job.job_title);
-      if (roleType === "internship") internshipCount += 1;
-      if (roleType === "entry") entryCount += 1;
+      if (job.last_verified_at && !job.stale) verified++;
+      for (const posting of postings) {
+        const label = getPostingSourceLabel(posting, posting.application_url || posting.posting_url, 0);
+        if (label !== "Source #1") sources.add(label.trim().toLowerCase());
+      }
+      for (const skill of job.skills || []) skills.set(skill, (skills.get(skill) || 0) + 1);
+      const group = category(job);
+      groups.set(group, (groups.get(group) || 0) + 1);
+      types.add(employment(job));
 
       const jobLocations = getUniqueLocations(job, postings);
       jobLocations.forEach((location) => locations.add(location.split(",")[0].trim()));
@@ -954,9 +1008,9 @@ function App() {
 
     return {
       totalJobs: jobs.length,
-      totalLinks,
-      internshipCount,
-      entryCount,
+      verified, sources: sources.size, types: [...types].sort(),
+      skills: [...skills].sort((a,b) => b[1] - a[1]),
+      categories: [...groups].sort((a,b) => b[1] - a[1]),
       hiringRegions,
       allLocations
     };
@@ -998,6 +1052,8 @@ function App() {
     const list = jobs.filter((job) => {
       const postings = getDeduplicatedPostings(job);
 
+      if (categoryFilter !== "all" && category(job) !== categoryFilter) return false;
+      if (employmentFilter !== "all" && employment(job) !== employmentFilter) return false;
       if (verifiedOnly && postings.length === 0) {
         return false;
       }
@@ -1047,7 +1103,7 @@ function App() {
     }
 
     return [...list].sort((a, b) => (b.id || 0) - (a.id || 0));
-  }, [jobs, searchQuery, roleFilter, locationFilter, verifiedOnly, sortBy]);
+  }, [jobs, searchQuery, categoryFilter, employmentFilter, roleFilter, locationFilter, verifiedOnly, sortBy]);
 
   function handleFileSelection(file) {
     if (!file) return;
@@ -1074,7 +1130,7 @@ function App() {
     formData.append("job_type", jobTypePref);
 
     try {
-      const res = await fetch(`${API_BASE}/upload-resume`, {
+      const res = await request(`${API_BASE}/upload-resume`, {
         method: "POST",
         body: formData
       });
@@ -1126,7 +1182,7 @@ function App() {
         formData.append("detected_skills", skill);
       }
 
-      const res = await fetch(`${API_BASE}/jobs/${targetJob.id}/explanation`, {
+      const res = await request(`${API_BASE}/jobs/${targetJob.id}/explanation`, {
         method: "POST",
         body: formData
       });
@@ -1163,7 +1219,7 @@ function App() {
   function navigateTo(view) {
     setActiveNav(view);
     setMobileMenuOpen(false);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
   }
 
   const navItems = [
@@ -1180,10 +1236,12 @@ function App() {
       icon: "briefcase",
       badge: stats.totalJobs > 0 ? stats.totalJobs : null
     },
-    { id: "automation", label: "Automation Centre", icon: "dashboard" },
-    { id: "applications", label: "Application Tracker", icon: "briefcase" }
+    { id: "applications", label: "Application Tracker", icon: "tracker", badge: records.length || null },
+    { id: "automation", label: "Automation Centre", icon: "flow" }
   ];
 
+  const listings = useMemo(() => new Map(jobs.map(job => [job.id, job])), [jobs]);
+  const matches = useMemo(() => new Map(analysisResult?.recommendedJobs.map(job => [job.id, job])), [analysisResult]);
   const hasJobMatches = Boolean(analysisResult?.recommendedJobs.length);
   const matchChatAnalysis = chatMode === "matches" && hasJobMatches ? analysisResult : null;
 
@@ -1202,11 +1260,11 @@ function App() {
       <aside className={`sidebar ${mobileMenuOpen ? "open" : ""}`}>
         <div className="sidebar-brand">
           <div className="brand-mark">
-            <Icon name="logo" size={16} />
+            <Icon name="logo" size={23} />
           </div>
           <div className="brand-text">
             <span className="brand-title">CareerLens AI</span>
-            <span className="brand-subtitle">Malaysian Tech Discovery</span>
+            <span className="brand-subtitle">Career intelligence</span>
           </div>
         </div>
 
@@ -1222,7 +1280,7 @@ function App() {
                 onClick={() => navigateTo(item.id)}
               >
                 <span className="nav-item-left">
-                  <Icon name={item.icon} size={16} />
+                  <Icon name={item.icon} size={19} />
                   <span>{item.label}</span>
                 </span>
                 {item.badge !== null && item.badge !== undefined && (
@@ -1253,7 +1311,7 @@ function App() {
               <>
                 <div className="resume-mini-value">No resume analyzed</div>
                 <div className="resume-mini-meta">
-                  Upload a PDF to find matching jobs
+                  {demo ? "Try a sample résumé" : "Upload a PDF to find matching jobs"}
                 </div>
               </>
             )}
@@ -1297,13 +1355,17 @@ function App() {
                 onClick={() => navigateTo("analyzer")}
               >
                 <Icon name="upload" size={14} />
-                {analysisResult ? "Analyze again" : "Upload PDF"}
+                {analysisResult ? "Analyze again" : demo ? "Try a résumé" : "Upload PDF"}
               </button>
             )}
           </div>
         </header>
 
-        <main className="page-content">
+        <main className="page-content" key={activeNav}>
+          {demo && <div className="demo-note">
+            <span><strong>Interactive demo</strong> · Sample jobs, simulated AI and automation</span>
+            <a href="./careerlens-ai.html">Back to project →</a>
+          </div>}
           {jobsError && (
             <div className="alert-error" style={{ marginBottom: "20px" }}>
               Backend connection error: {jobsError}
@@ -1317,270 +1379,43 @@ function App() {
             <div>
               <section className="overview-hero" aria-labelledby="overview-title">
                 <div className="overview-hero-content">
-                  <h1 id="overview-title">Find your next tech role.</h1>
-                  <p>Explore Malaysian tech jobs or upload your résumé to see which roles fit your skills and experience.</p>
+                  <div className="eyebrow"><Icon name="sparkles"/> CareerLens AI &nbsp;/&nbsp; Malaysia</div>
+                  <h1 id="overview-title">Discover Your Next <span>Career Opportunity.</span></h1>
+                  <p>Find tech jobs across Malaysia and see how your resume matches the skills employers need.</p>
                   <div className="overview-actions">
-                    <button type="button" className="btn btn-primary" onClick={() => navigateTo("analyzer")}>
-                      <Icon name="upload" size={16} />
-                      Analyze résumé
+                    <button className="btn btn-primary" onClick={() => navigateTo("analyzer")}>
+                      <Icon name="upload"/> {demo ? "Try a sample résumé" : "Analyse My Resume"}
                     </button>
-                    <button type="button" className="btn btn-secondary" onClick={() => navigateTo("jobs")}>
-                      Browse jobs
-                    </button>
+                    <button className="btn btn-secondary" onClick={() => navigateTo("jobs")}>Explore Jobs &rarr;</button>
                   </div>
                 </div>
+                <Orbit />
               </section>
-
               <div className="kpi-grid">
-                <div className="kpi-card">
-                  <div className="kpi-top">
-                    <span>Indexed IT Roles</span>
-                    <Icon name="briefcase" size={15} />
-                  </div>
-                  <div className="kpi-value">
-                    {loadingJobs ? "—" : stats.totalJobs}
-                  </div>
-                  <div className="kpi-footnote">
-                    Curated Malaysian tech positions
-                  </div>
-                </div>
-
-                <div className="kpi-card">
-                  <div className="kpi-top">
-                    <span>Application Channels</span>
-                    <Icon name="external" size={15} />
-                  </div>
-                  <div className="kpi-value">
-                    {loadingJobs ? "—" : stats.totalLinks}
-                  </div>
-                  <div className="kpi-footnote">
-                    Direct career portals & job boards
-                  </div>
-                </div>
-
-                <div className="kpi-card">
-                  <div className="kpi-top">
-                    <span>Internship & Grad Roles</span>
-                    <Icon name="sparkles" size={15} />
-                  </div>
-                  <div className="kpi-value">
-                    {loadingJobs
-                      ? "—"
-                      : stats.internshipCount + stats.entryCount}
-                  </div>
-                  <div className="kpi-footnote">
-                    {stats.internshipCount} internships · {stats.entryCount}{" "}
-                    entry-level
-                  </div>
-                </div>
-
-                <div className="kpi-card">
-                  <div className="kpi-top">
-                    <span>Extracted Resume Skills</span>
-                    <Icon name="file" size={15} />
-                  </div>
-                  <div className="kpi-value">
-                    {analysisResult
-                      ? analysisResult.detectedSkills.length
-                      : 0}
-                  </div>
-                  <div className="kpi-footnote">
-                    {analysisResult
-                      ? `From ${analysisResult.filename}`
-                      : "Upload PDF to extract skills"}
-                  </div>
-                </div>
+                {[
+                  ["Available jobs", stats.totalJobs, "briefcase"],
+                  ["Verified listings", stats.verified, "check"],
+                  ["Job sources", stats.sources, "external"],
+                  ["Resume analysis", uploading ? "Processing" : analysisResult ? "Complete" : resumeFile ? "Ready" : "No file", "file"]
+                ].map(([label, value, icon], i) =>
+                  <div className="kpi-card" key={label}>
+                    <div className="kpi-top"><Icon name={icon} size={19}/>{label}</div>
+                    <div className="kpi-value" key={value}>{i < 3 && loadingJobs ? <div className="skeleton"/> :
+                      i < 3 && jobsError && !jobs.length ? "\u2014" : value.toLocaleString()}</div>
+                  </div>)}
               </div>
-
-              <div className={analysisResult ? "dashboard-grid" : "dashboard-grid dashboard-grid-empty"}>
-                {analysisResult && (
-                  <div className="card">
-                    <div className="card-header">
-                      <div>
-                        <h2 className="card-title">Résumé recommendations</h2>
-                        <p className="card-subtitle">
-                          {analysisResult.recommendedJobs.length} results
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => navigateTo("analyzer")}
-                      >
-                        View results
-                      </button>
-                    </div>
-                    <div className="job-stack">
-                      {analysisResult.recommendedJobs
-                        .slice(0, 3)
-                        .map((job, idx) => (
-                          <div
-                            key={job.id ?? idx}
-                            className="posting-row"
-                            style={{ backgroundColor: "var(--bg-surface)" }}
-                          >
-                            <div className="posting-meta">
-                              <div className="posting-source">
-                                #{idx + 1} · {job.job_title}
-                              </div>
-                              <div className="posting-status">
-                                {job.company_name} ·{" "}
-                                {toPercent(job.similarity_score)}/100 ranking score ·{" "}
-                                {job.matched_skills?.length || 0} matched skills
-                              </div>
-                            </div>
-                            {bookmarkFor(job)}
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              onClick={() => navigateTo("analyzer")}
-                            >
-                              Inspect
-                            </button>
-                          </div>
-                        ))}
-                    </div>
+              <div className="dashboard-grid">
+                <section className="feed">
+                  <div className="card-header">
+                    <h2 className="card-title">{hasJobMatches ? "Recommended jobs" : "Latest jobs"}</h2>
+                    <button className="text-link" onClick={() => navigateTo(hasJobMatches ? "analyzer" : "jobs")}>View all &rarr;</button>
                   </div>
-                )}
-
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "20px"
-                  }}
-                >
-                  <div className="card">
-                    <div className="card-header">
-                      <div>
-                        <h2 className="card-title">Resume Profile Status</h2>
-                        <p className="card-subtitle">
-                          AI skill extraction + role matching
-                        </p>
-                      </div>
-                    </div>
-
-                    {analysisResult ? (
-                      <div>
-                        <p
-                          style={{
-                            margin: "0 0 12px",
-                            fontSize: "13px",
-                            color: "var(--text-secondary)"
-                          }}
-                        >
-                          Analyzed <strong>{analysisResult.filename}</strong> (
-                          {analysisResult.totalPages} pages) and detected{" "}
-                          <strong>
-                            {analysisResult.detectedSkills.length} technical
-                            skills
-                          </strong>
-                          .
-                        </p>
-                        <div
-                          className="skills-wrap"
-                          style={{ marginBottom: "14px" }}
-                        >
-                          {analysisResult.detectedSkills
-                            .slice(0, 10)
-                            .map((skill) => (
-                              <span
-                                key={skill}
-                                className={`skill-chip ${
-                                  matchedSkillSet.has(skill.toLowerCase())
-                                    ? "matched"
-                                    : ""
-                                }`}
-                              >
-                                {skill}
-                              </span>
-                            ))}
-                          {analysisResult.detectedSkills.length > 10 && (
-                            <span className="skill-chip">
-                              +{analysisResult.detectedSkills.length - 10} more
-                            </span>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() => navigateTo("analyzer")}
-                        >
-                          View All {analysisResult.recommendedJobs.length}{" "}
-                          Results
-                        </button>
-                      </div>
-                    ) : (
-                      <div>
-                        <p
-                          style={{
-                            margin: "0 0 14px",
-                            fontSize: "13px",
-                            color: "var(--text-secondary)"
-                          }}
-                        >
-                          Upload your PDF resume to extract your programming
-                          languages, frameworks, and tools, then rank the best
-                          matching roles.
-                        </p>
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() => navigateTo("analyzer")}
-                        >
-                          <Icon name="upload" size={14} />
-                          Upload PDF Resume
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="card">
-                    <div className="card-header">
-                      <div>
-                        <h2 className="card-title">Top Hiring Locations</h2>
-                        <p className="card-subtitle">
-                          Roles by Malaysian state and federal territory
-                        </p>
-                      </div>
-                    </div>
-
-                    {stats.totalJobs > 0 ? (
-                      <div className="hub-list">
-                        {stats.hiringRegions.map(([region, count]) => {
-                          const pct =
-                            stats.totalJobs > 0
-                              ? Math.round((count / stats.totalJobs) * 100)
-                              : 0;
-                          return (
-                            <div className="hub-row" key={region}>
-                              <div className="hub-row-header">
-                                <span className="hub-name">{region}</span>
-                                <span className="hub-count">{count} roles</span>
-                              </div>
-                              <div className="progress-track">
-                                <div
-                                  className="progress-fill"
-                                  style={{ width: `${pct}%` }}
-                                />
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <p
-                        style={{
-                          margin: 0,
-                          fontSize: "13px",
-                          color: "var(--text-muted)"
-                        }}
-                      >
-                        Location metadata will appear once jobs finish loading.
-                      </p>
-                    )}
-                  </div>
-                </div>
+                  {loadingJobs ? <div className="skeleton"/> : !(hasJobMatches || jobs.length) &&
+                    <p>{jobsError ? "Listings unavailable." : "No available listings yet."}</p>}
+                  {(hasJobMatches ? analysisResult.recommendedJobs : jobs).slice(0, 4).map(job =>
+                    <Preview key={job.id} job={{ ...job, ...listings.get(job.id) }} bookmark={bookmarkFor(job)} />)}
+                </section>
+                <Insights stats={stats} />
               </div>
             </div>
           )}
@@ -1591,7 +1426,7 @@ function App() {
                 <div>
                   <h1 className="page-title">Résumé Analyzer</h1>
                   <p className="page-description">
-                    Upload your PDF to see the skills we find and the jobs that best fit your experience.
+                    {demo ? "Choose a sample résumé to rank jobs by the percentage of required skills it covers." : "Upload your PDF to see the skills we find and the jobs that best fit your experience."}
                   </p>
                 </div>
               </div>
@@ -1600,13 +1435,27 @@ function App() {
                 <div className="card">
                   <div className="card-header">
                     <div>
-                      <h2 className="card-title">Upload your résumé</h2>
+                      <h2 className="card-title">{demo ? "Sample résumé" : "Upload your résumé"}</h2>
                       <p className="card-subtitle">
-                        Choose a PDF with selectable text.
+                        {demo ? "Choose a profile, then find matching jobs." : "Choose a PDF with selectable text."}
                       </p>
                     </div>
                   </div>
 
+                  {demo ? (
+                    <div className="demo-profiles">
+                      {Object.entries(profiles).map(([name, skills]) =>
+                        <button key={name} type="button" aria-pressed={resumeFile?.name === name}
+                          disabled={uploading} onClick={() => {
+                            setResumeFile(new File([], name, { type: "application/pdf" }));
+                            setAnalysisResult(null);
+                            setTierFilter("all");
+                          }}>
+                          <strong>{name.slice(0, -4)}</strong>
+                          <span>{skills.join(" · ")}</span>
+                        </button>)}
+                    </div>
+                  ) : <>
                   <button
                     type="button"
                     disabled={uploading}
@@ -1640,7 +1489,9 @@ function App() {
                     onChange={(e) => handleFileSelection(e.target.files?.[0])}
                   />
 
-                  {resumeFile && (
+                  </>}
+
+                  {!demo && resumeFile && (
                     <div className="selected-file-bar">
                       <div style={{ minWidth: 0 }}>
                         <div
@@ -1747,13 +1598,14 @@ function App() {
                   </div>
 
                   {uploading ? (
-                    <div
+                    <div role="status"
                       style={{
                         display: "flex",
                         flexDirection: "column",
                         gap: "10px"
                       }}
                     >
+                      <span>{demo ? "Matching sample skills to jobs..." : "Analysing your PDF and matching skills to jobs..."}</span>
                       <div
                         className="skeleton"
                         style={{ height: "20px", width: "60%" }}
@@ -1822,8 +1674,7 @@ function App() {
                         border: "1px solid var(--border-subtle)"
                       }}
                     >
-                      Upload a PDF resume on the left to inspect your extracted
-                      skill profile and qualified matches.
+                      {demo ? "Run a sample analysis to see skills and matches." : "Upload a PDF resume on the left to inspect your extracted skill profile and qualified matches."}
                     </div>
                   )}
                 </div>
@@ -1928,7 +1779,7 @@ function App() {
                         {roles.map((job) => (
                           <JobCard bookmark={bookmarkFor(job)}
                             key={job.id}
-                            job={job}
+                            job={{ ...job, ...listings.get(job.id) }}
                             rank={label ? null : analysisResult.recommendedJobs.findIndex((item) => item.id === job.id) + 1}
                             onGenerateExplanation={handleGenerateExplanation}
                             isGeneratingExplanation={explainingJobId === job.id}
@@ -1949,7 +1800,7 @@ function App() {
                   <h1 className="page-title">Job Explorer</h1>
                   <p className="page-description">
                     Search and filter all {stats.totalJobs} indexed Malaysian IT
-                    roles and available application links.
+                    roles and available application links. Categories and employment types are inferred from listing text.
                   </p>
                 </div>
               </div>
@@ -1960,7 +1811,8 @@ function App() {
                     <Icon name="search" size={15} />
                   </span>
                   <input
-                    type="text"
+                    type="search"
+                    aria-label="Search jobs"
                     className="input"
                     placeholder="Search by title, company, or city..."
                     value={searchQuery}
@@ -2004,6 +1856,16 @@ function App() {
                   ))}
                 </select>
 
+                <select className="select" aria-label="Category inferred from title" value={categoryFilter}
+                  onChange={event => { setCategoryFilter(event.target.value); setVisibleCount(12); }}>
+                  <option value="all">All categories</option>
+                  {stats.categories.map(([name]) => <option key={name}>{name}</option>)}
+                </select>
+                <select className="select" aria-label="Employment type from listing text"
+                  value={employmentFilter} onChange={event => { setEmploymentFilter(event.target.value); setVisibleCount(12); }}>
+                  <option value="all">All employment types</option>
+                  {stats.types.map(type => <option key={type}>{type}</option>)}
+                </select>
                 <select
                   className="select"
                   aria-label="Sort jobs"
@@ -2073,6 +1935,8 @@ function App() {
                     className="btn btn-secondary"
                     onClick={() => {
                       setSearchQuery("");
+                      setCategoryFilter("all");
+                      setEmploymentFilter("all");
                       setRoleFilter("all");
                       setLocationFilter("all");
                       setVerifiedOnly(false);
@@ -2085,7 +1949,7 @@ function App() {
                 <>
                   <div className="job-stack">
                     {filteredJobs.slice(0, visibleCount).map((job) => (
-                      <JobCard bookmark={bookmarkFor(job)} key={job.id} job={job} />
+                      <JobCard bookmark={bookmarkFor(job)} key={job.id} job={{ ...matches.get(job.id), ...job }} />
                     ))}
                   </div>
 

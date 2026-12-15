@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session, selectinload
 
 from backend.automation_api import router
 from backend.availability import verification, application_options, is_recommendable
-from backend.database import engine
+from backend.database import engine, initialize_empty_database
+from backend.deadlines import get_application_deadline
 from backend.groq_service import extract_skills
 from backend.explanation_service import answer_match_question, generate_match_explanation
 from backend.models import Base, Job
@@ -26,8 +27,7 @@ from backend.recommender import (
 )
 
 
-# Ensure tables exist
-Base.metadata.create_all(bind=engine)
+initialize_empty_database(engine, Base.metadata)
 
 app = FastAPI(title="AI Job Analyzer & Recommendation API")
 
@@ -147,6 +147,8 @@ def get_jobs():
                 "company_name": job.company_name,
                 "job_title": job.job_title,
                 **verification(job),
+                "deadline": get_application_deadline(job.description),
+                "skills": extract_job_skills(job.job_title, job.description),
                 "description": job.description,
                 "work_description": job.work_description,
                 "location": job.location or fallback_location,

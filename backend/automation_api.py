@@ -80,6 +80,8 @@ def stats():
     with Session(engine) as db:
         return dict(db.execute(select(
             func.count().label("total"),
+            func.count().filter(Run.workflow == "Job ingestion").label("ingestions"),
+            func.coalesce(func.sum(Run.inserted).filter(Run.workflow == "Job ingestion"), 0).label("imported"),
             func.count().filter(Run.status == "SUCCESS").label("successful"),
             func.count().filter(Run.status == "FAILED").label("failed"),
             func.count().filter(Run.status == "PARTIAL_SUCCESS").label("partial"),

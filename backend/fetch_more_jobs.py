@@ -1,5 +1,8 @@
 import json
+from contextlib import closing
+from pathlib import Path
 import re
+import sqlite3
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -7,18 +10,20 @@ from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
 import requests
-from sqlalchemy import case, func, literal, select
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, inspect, literal, select, text
+from sqlalchemy.orm import Session, selectinload
 
 if __name__ == "__main__" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 try:
+    from .deadlines import MALAYSIA_TIME
     from .availability import is_valid_url, is_usable_posting
     from .settings import headcount_key, RECHECK_LIMIT, STALE_DAYS
     from .database import engine, upsert
     from .models import JobFetchProgress, HeadcountJobRecheck, HeadcountPostingJob, Job, Posting, PostingVerification
 except ImportError:
+    from deadlines import MALAYSIA_TIME
     from availability import is_valid_url, is_usable_posting
     from settings import headcount_key, RECHECK_LIMIT, STALE_DAYS
     from database import engine, upsert
@@ -1494,6 +1499,9 @@ def update_posting_status(posting, item):
     result = item["latest_check_result"]
     checked_at = item["latest_checked_at"]
     changes = {}
+    for field in ("source_posted_at", "first_seen_at"):
+        if item.get(field) and item[field] != getattr(posting, field):
+            changes[field] = item[field]
     for field in ("application_url", "posting_url"):
         url = item.get(field)
         if is_valid_url(url) and len(url) <= 1000 and not is_valid_url(getattr(posting, field)):
@@ -1873,8 +1881,57 @@ def print_diagnostic_report(diagnostics, missing_field_counts, rejected_titles, 
 # MAIN COLLECTION FUNCTION
 # ==========================================
 
+def old_posting(posted, first_seen, cutoff):
+    for value in (posted, first_seen):
+        if not value:
+            continue
+        try:
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if stamp.tzinfo:
+            stamp = stamp.astimezone(MALAYSIA_TIME)
+        return stamp.date() <= cutoff
+    return False
+
+
+def backup_before_cleanup(db):
+    bind = db.get_bind()
+    if bind.dialect.name != "sqlite" or bind.url.database in (None, "", ":memory:"):
+        return
+    path = Path(bind.url.database).with_suffix(".before-retention.db")
+    if path.exists():
+        return
+    pending = path.with_suffix(".pending.db")
+    with closing(sqlite3.connect(pending)) as target:
+        db.connection().connection.driver_connection.backup(target)
+    pending.replace(path)
+
+
+def cleanup_old_jobs(cutoff):
+    """Remove a whole job only when every posting is dated and old enough."""
+    with Session(engine) as db, db.begin():
+        protected = set()
+        if inspect(db.connection()).has_table("job_applications"):
+            protected.update(db.scalars(text("SELECT job_id FROM job_applications")))
+        jobs = db.scalars(select(Job).where(Job.postings.any()).options(selectinload(Job.postings)))
+        expired = [
+            job for job in jobs if job.id not in protected and all(
+                old_posting(p.source_posted_at, p.first_seen_at, cutoff) for p in job.postings
+            )
+        ]
+        if expired:
+            backup_before_cleanup(db)
+            for job in expired:
+                db.delete(job)
+        return {job.id for job in expired}
+
+
 def collect(diagnostics, inserted_ids):
+    cutoff = datetime.now(MALAYSIA_TIME).date() - timedelta(days=30)
     diagnostics.update({
+        "deleted_old_jobs": 0,
+        "skipped_old_jobs": 0,
         "missing_fields": 0,
         "excluded": 0,
         "review": 0,
@@ -1917,6 +1974,9 @@ def collect(diagnostics, inserted_ids):
         raise RuntimeError("HEADCOUNTLABS_API_KEY not found.")
 
     updated_ids = set()
+    # Older SQLite catalogs predate cursor persistence. Keep pagination within a run.
+    can_resume = inspect(engine).has_table(JobFetchProgress.__tablename__)
+    diagnostics["cursor_persistence"] = can_resume
     existing_jobs = load_existing_jobs()
     seen_api_jobs = set()
 
@@ -1953,7 +2013,7 @@ def collect(diagnostics, inserted_ids):
                 report(f"\nSearching: {search_title}")
 
                 with Session(engine) as db:
-                    saved = db.get(JobFetchProgress, search_title)
+                    saved = db.get(JobFetchProgress, search_title) if can_resume else None
                 cursor = snapshot = None
                 depth = 0
                 seen_cursors = set()
@@ -1987,7 +2047,8 @@ def collect(diagnostics, inserted_ids):
                     except CursorRejected:
                         # Page one already ran. Save its continuation for the next
                         # run instead of spending another request on this keyword.
-                        save_progress(search_title, filters, snapshot, first_cursor, 1)
+                        if can_resume:
+                            save_progress(search_title, filters, snapshot, first_cursor, 1)
                         diagnostics["cursor_resets"] += 1
                         diagnostics["failed_pages"] += 1
                         break
@@ -2197,6 +2258,14 @@ def collect(diagnostics, inserted_ids):
                                 )
                                 continue
 
+                            extracted = extract_all_postings(job_data)
+                            if extracted["postings"] and all(
+                                old_posting(p["source_posted_at"], p["first_seen_at"], cutoff)
+                                for p in extracted["postings"]
+                            ):
+                                diagnostics["skipped_old_jobs"] += 1
+                                page_skipped += 1
+                                continue
                             diagnostics["eligible"] += 1
 
                             if category not in category_counts:
@@ -2217,8 +2286,6 @@ def collect(diagnostics, inserted_ids):
 
                             if DRY_RUN:
                                 continue
-
-                            extracted = extract_all_postings(job_data)
 
                             new_job = Job(
                                 postings=[],
@@ -2280,9 +2347,11 @@ def collect(diagnostics, inserted_ids):
                     if cursor in seen_cursors:
                         diagnostics["failed_pages"] += 1
                         diagnostics["cursor_resets"] += 1
-                        save_progress(search_title, filters, snapshot, None, depth)
+                        if can_resume:
+                            save_progress(search_title, filters, snapshot, None, depth)
                         break
-                    save_progress(search_title, filters, snapshot, cursor, depth)
+                    if can_resume:
+                        save_progress(search_title, filters, snapshot, cursor, depth)
                     if not cursor:
                         diagnostics["completed_searches"] += 1
                         break
@@ -2298,6 +2367,9 @@ def collect(diagnostics, inserted_ids):
                     break
 
             if not DRY_RUN:
+                deleted = cleanup_old_jobs(cutoff)
+                diagnostics["deleted_old_jobs"] = len(deleted)
+                updated_ids.difference_update(deleted)
                 recheck_saved_jobs(api_session, diagnostics, updated_ids)
                 diagnostics["existing_jobs_enriched"] = len(updated_ids.difference(inserted_ids))
 
@@ -2353,6 +2425,27 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--verify-only", action="store_true", help="Only recheck saved jobs")
-    result = fetch_more_jobs(verify_only=parser.parse_args().verify_only)
-    report(result)
+    parser.add_argument("--summary-only", action="store_true", help="Print a single safe JSON log entry")
+    args = parser.parse_args()
+    if __package__:
+        from .automation import Busy
+    else:
+        from automation import Busy
+    from contextlib import redirect_stdout, nullcontext
+    try:
+        with redirect_stdout(None) if args.summary_only else nullcontext():
+            result = fetch_more_jobs(verify_only=args.verify_only)
+    except Busy:
+        report(json.dumps({"status": "BUSY", "error": "Another execution is active"}))
+        sys.exit(2)
+    except Exception as exc:
+        if not args.summary_only:
+            raise
+        report(json.dumps({"status": "FAILED", "error": type(exc).__name__}))
+        sys.exit(1)
+    if args.summary_only:
+        result.pop("summary", None)
+        report(json.dumps(result))
+    else:
+        report(result)
     sys.exit(0 if result["status"] == "SUCCESS" else 1)

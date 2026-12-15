@@ -30,6 +30,74 @@ def page(records, cursor=None):
     return response
 
 
+def test_legacy_catalog_without_progress_table(tmp_path, monkeypatch):
+    from sqlalchemy import inspect
+    from backend.models import JobFetchProgress
+
+    legacy = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
+    Base.metadata.create_all(legacy, tables=[
+        t for t in Base.metadata.sorted_tables if t is not JobFetchProgress.__table__
+    ])
+    monkeypatch.setattr(source, "engine", legacy)
+    monkeypatch.setattr(source, "SEARCH_TITLES", ["software"])
+    monkeypatch.setenv("HEADCOUNTLABS_API_KEY", "test")
+    monkeypatch.setattr(source.requests.Session, "get", Mock(return_value=page([])))
+    try:
+        result = source.fetch_more_jobs()
+        assert result["status"] == "SUCCESS"
+        assert result["summary"]["cursor_persistence"] is False
+        assert not inspect(legacy).has_table("job_fetch_progress")
+    finally:
+        legacy.dispose()
+
+
+def test_quality_missing_fields_and_bad_secondary_url(client, database):
+    from backend.models import Posting
+
+    with Session(database) as db:
+        db.add(Job(company_name=" ", job_title="", description="",
+                   postings=[Posting(application_url="https://example.org", posting_url="bad")]))
+        db.commit()
+    result = client.get("/automation/quality").json()
+    assert result["missing"] == 1
+    assert set(result["records"][0]["errors"]) == {
+        "Missing title", "Missing company", "Missing description", "Invalid application URL"
+    }
+
+
+def test_retention(database, tmp_path):
+    import sqlite3
+    from datetime import datetime, timedelta
+    from backend.models import Posting
+
+    today = datetime.now(source.MALAYSIA_TIME).date()
+    old = (today - timedelta(days=30)).isoformat()
+    recent = (today - timedelta(days=29)).isoformat()
+    assert not source.old_posting(old + "T16:00:00Z", None, today - timedelta(days=30))
+    with database.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE job_applications(job_id INTEGER REFERENCES jobs(id))")
+        conn.exec_driver_sql("INSERT INTO job_applications VALUES (5)")
+    with Session(database) as db:
+        for i, dates in enumerate([[old], [None], [old, recent], [old, None], [old], []], 1):
+            db.add(Job(id=i, job_title=str(i), company_name="Test", description="Test",
+                       postings=[Posting(source_posted_at=d, first_seen_at=old if i == 2 else None)
+                                 for d in dates]))
+        db.commit()
+    incoming = dict(title="Software Engineer", employer_name="Test",
+                    currentness="current", description="Develop Python software",
+                    postings=[dict(posting_id="old", source_posted_at=old, application_url="https://example.org")])
+    source.requests.Session.get.side_effect = [page([incoming]), page([incoming])]
+    result = source.fetch_more_jobs()
+    assert result["summary"]["deleted_old_jobs"] == 2
+    assert result["summary"]["skipped_old_jobs"] == 1
+    assert source.fetch_more_jobs()["summary"]["deleted_old_jobs"] == 0
+    with Session(database) as db:
+        assert set(db.scalars(select(Job.id))) == {3, 4, 5, 6}
+    backup = sqlite3.connect(tmp_path / "test.before-retention.db")
+    assert backup.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 6
+    backup.close()
+
+
 def test_ingest(database):
     job = dict(
         title="Software Engineer",
@@ -170,7 +238,9 @@ def test_api(client):
     assert result["status"] == "SUCCESS"
     assert client.get("/automation/executions/1").json() == result
     assert client.get("/automation/status").json() == result
-    assert client.get("/automation/stats").json()["successful"] == 1
+    stats = client.get("/automation/stats").json()
+    assert stats["successful"] == stats["ingestions"] == 1
+    assert stats["imported"] == 0
     assert client.get("/automation/executions/2").status_code == 404
     assert client.get("/automation/executions?limit=0").status_code == 422
 
@@ -295,29 +365,19 @@ def test_enrichment_and_deadline(database):
 
 
 def test_main_routes(database, monkeypatch):
-    import sys
-    from types import SimpleNamespace
     from fastapi.testclient import TestClient
-    from backend import database as config
+    from backend import database as config, automation_api
 
     monkeypatch.setattr(config, "engine", database)
-    monkeypatch.setitem(
-        sys.modules, "openai", SimpleNamespace(OpenAIError=Exception, OpenAI=Mock())
-    )
-    monkeypatch.setitem(sys.modules, "pypdf", SimpleNamespace(PdfReader=Mock()))
-    monkeypatch.setitem(
-        sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=Mock())
-    )
-    try:
-        from backend.main import app
+    monkeypatch.setattr(automation_api, "engine", database)
+    monkeypatch.setenv("AUTOMATION_API_KEY", "test")
+    from backend import main
 
-        with TestClient(app) as http:
-            assert http.get("/jobs").json() == []
-            assert http.get("/automation/stats").status_code == 401
-            assert "/upload-resume" in http.get("/openapi.json").json()["paths"]
-    finally:
-        for module in ("main", "recommender", "groq_service", "explanation_service"):
-            sys.modules.pop("backend." + module, None)
+    monkeypatch.setattr(main, "engine", database)
+    with TestClient(main.app) as http:
+        assert http.get("/jobs").json() == []
+        assert http.get("/automation/stats").status_code == 401
+        assert "/upload-resume" in http.get("/openapi.json").json()["paths"]
 
 
 def test_application_options():

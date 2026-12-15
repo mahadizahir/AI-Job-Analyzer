@@ -1,0 +1,160 @@
+name: CareerLens Docker memory test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feature/automation-v2
+          persist-credentials: false
+      - name: Prepare isolated build context
+        run: |
+          git rev-parse HEAD
+          mkdir -p "$RUNNER_TEMP/test/backend"
+          cp backend/*.py "$RUNNER_TEMP/test/backend/"
+          cp requirements.txt "$RUNNER_TEMP/test/"
+          cd "$RUNNER_TEMP/test"
+          cat > Dockerfile <<'EOF'
+          FROM python:3.14-slim
+          WORKDIR /app
+          ENV CAREERLENS_DB=sqlite HF_HOME=/hf PYTHONUNBUFFERED=1
+          COPY requirements.txt .
+          RUN pip install --no-cache-dir -r requirements.txt && pip check && pip freeze
+          COPY backend backend
+          COPY probe.py .
+          CMD ["python","-m","uvicorn","probe:app","--host","0.0.0.0","--port","8080","--workers","1"]
+          EOF
+          cat > baked <<'EOF'
+          FROM careerlens:runtime
+          RUN python -c "from backend.recommender import get_model; get_model()"
+          ENV HF_HUB_OFFLINE=1
+          EOF
+          cat > probe.py <<'EOF'
+          import time
+          start = time.monotonic()
+          from pathlib import Path
+          from sqlalchemy.orm import Session
+          from backend.main import app
+          from backend.database import engine
+          from backend.models import Job
+          from backend.recommender import get_model, recommend_jobs
+
+          assert engine.dialect.name == "sqlite"
+          with Session(engine) as db:
+              for i in range(582):
+                  role = ["Python SQL backend developer", "React JavaScript engineer", "Java developer"][i % 3]
+                  db.add(Job(company_name=f"Fixture {i}", job_title=role,
+                             description=(f"{role} building REST APIs and automated tests for project {i}. " * 12),
+                             application_url=f"https://example.org/jobs/{i}"))
+              db.commit()
+
+          def stage(name, since):
+              print(name, round(time.monotonic()-since, 3), "seconds", flush=True)
+
+          stage("Import and fixture", start)
+          cache = Path("/hf")
+          def weights():
+              return sum(p.stat().st_size for p in cache.rglob("*") if p.is_file() and not p.is_symlink())
+
+          @app.post("/_benchmark")
+          def benchmark():
+              before = weights()
+              t = time.monotonic()
+              model = get_model()
+              stage("Model load including any download", t)
+              after = weights()
+              print("HF cache bytes before/after", before, after, flush=True)
+              resume = "Python SQL backend developer building REST APIs and automated tests."
+              t = time.monotonic()
+              vector = model.encode(resume, normalize_embeddings=True)
+              stage("Resume embedding", t)
+              assert vector.shape == (384,)
+              for label in ("Cold recommendation including job embeddings", "Cached recommendation"):
+                  t = time.monotonic()
+                  rows = recommend_jobs(resume, ["Python", "SQL"])
+                  stage(label, t)
+                  assert rows and any(r["matched_skills"] for r in rows)
+                  assert all(a["similarity_score"] >= b["similarity_score"] for a,b in zip(rows, rows[1:]))
+                  for r in rows:
+                      if r["matched_skills"] or r["missing_skills"]:
+                          assert abs(r["similarity_score"] - .75*r["semantic_score"] - .25*r["skill_overlap_score"]) < 1e-6
+              return {"matches":len(rows), "dimensions":len(vector), "ranking":"passed"}
+          EOF
+      - name: Build and measure
+        run: |
+          cd "$RUNNER_TEMP/test"
+          exec > >(tee -a "$GITHUB_STEP_SUMMARY") 2>&1
+          echo '~~~'
+          failed=0
+          build() {
+            start=$SECONDS
+            docker build --progress=plain -f "$1" -t "careerlens:$2" . > "$2.log" 2>&1 || {
+              echo "$2 build failed in $((SECONDS-start))s"
+              tail -100 "$2.log"
+              return 1
+            }
+            echo "$2 build took $((SECONDS-start))s"
+            docker image inspect -f '{{.Size}} bytes' "careerlens:$2"
+          }
+          build Dockerfile runtime || exit 1
+          variants=runtime
+          if build baked baked; then variants="runtime baked"; else failed=1; fi
+          for mode in $variants; do
+            for ram in 1 2; do
+              name="test-$mode-$ram"
+              echo "=== $name GiB ==="
+              start=$(date +%s%3N)
+              docker run -d --name "$name" --cpus=1 --memory="${ram}g" --memory-swap="${ram}g" \
+                -p 127.0.0.1:18080:8080 "careerlens:$mode"
+              pid=$(docker inspect -f '{{.State.Pid}}' "$name")
+              rel=$(awk -F: '$1=="0"{print $3}' /proc/$pid/cgroup || true)
+              cg="/sys/fs/cgroup$rel"
+              sample="$name.peak"
+              (
+                while [[ -n "$rel" && "$rel" != / ]] && read -r peak < "$cg/memory.peak"; do
+                  echo "$peak" >> "$sample"
+                  sleep .1
+                done
+              ) 2>/dev/null &
+              monitor=$!
+              url=http://127.0.0.1:18080
+              ready=0
+              for i in {1..240}; do
+                if curl -fs --max-time 2 "$url/" > root.json; then ready=1; break; fi
+                [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || break
+                sleep 1
+              done
+              if [ "$ready" = 1 ]; then
+                echo "GET / OK after $(($(date +%s%3N)-start)) ms"
+                cat root.json; echo
+                if curl -fsS --max-time 30 "$url/jobs" > jobs.json &&
+                   python -c "import json; assert len(json.load(open('jobs.json')))==582" &&
+                   curl -fsS --max-time 480 -X POST "$url/_benchmark"; then
+                  echo " GET /jobs and recommendation passed"
+                else failed=1; fi
+              else echo "Startup failed"; failed=1; fi
+              docker logs "$name" 2>&1 | tail -45
+              docker inspect -f 'OOMKilled={{.State.OOMKilled}} running={{.State.Running}} exit={{.State.ExitCode}}' "$name"
+              kill "$monitor" 2>/dev/null || true
+              wait "$monitor" || true
+              if [[ -n "$rel" && "$rel" != / && -r "$cg/memory.peak" ]]; then
+                awk '{print "Peak MiB:",$1/1048576}' "$cg/memory.peak"
+                cat "$cg/memory.events"
+                grep -qx 'oom_kill 0' "$cg/memory.events" || failed=1
+              else
+                echo "Exact peak unavailable after exit"
+                if [ -s "$sample" ]; then
+                  tail -1 "$sample" | awk '{print "Last observed peak MiB:",$1/1048576}'
+                fi
+                failed=1
+              fi
+              docker rm -f "$name"
+            done
+          done
+          echo '~~~'
+          exit "$failed"

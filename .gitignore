@@ -12,6 +12,7 @@ backend/.env
 backend/.env.deepseek
 
 # Generated data
+/logs/
 *.db
 *.db-journal
 *.sqlite
